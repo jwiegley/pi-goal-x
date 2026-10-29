@@ -49,6 +49,7 @@
     "./tests/goal-leftover-state.test.ts",
     "./tests/goal-lifecycle-fuzz.test.ts",
     "./tests/goal-live-retention.test.ts",
+    "./tests/goal-lock.test.ts",
     "./tests/goal-modal-escape.test.ts",
     "./tests/goal-mutation-boundary.test.ts",
     "./tests/goal-network-recovery.test.ts",
