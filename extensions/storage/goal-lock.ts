@@ -27,7 +27,7 @@ export function acquireGoalLock(
 	const attempts = opts.attempts ?? 8;
 	// An external pool is checked on every lock. The default pool only needs its
 	// lock folder made once, which acquireFileLock does when the folder is missing.
-	if (isExternalGoalStorage(ctx)) ensureGoalStorageDirectory(ctx, GOAL_LOCK_DIR, false);
+	if (isExternalGoalStorage(ctx)) ensureGoalStorageDirectory(ctx, GOAL_LOCK_DIR);
 	return acquireFileLock(path.join(goalStoragePath(ctx, GOAL_LOCK_DIR), `${safeLockName(goalId)}.lock`), {
 		attempts,
 		retryMs: opts.retryMs ?? 1,
