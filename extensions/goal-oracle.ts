@@ -277,7 +277,7 @@ type OracleSessionFactory = {
 	subscribe?: (listener: (event: unknown) => void) => () => void;
 };
 
-export { armOracleAdvice, consumeOracleFollowupMarker, hasPendingOracleAdviceForFocusedGoal } from "./goal-oracle-marker.ts";
+export { armOracleAdvice, rearmOracleAdvice, type ArmedAdvice, consumeOracleFollowupMarker, hasPendingOracleAdviceForFocusedGoal } from "./goal-oracle-marker.ts";
 
 export function renderActionableOracleAdvice(advice: OracleAdvice): string {
 	const recommended = advice.alternatives[advice.recommendedIndex]!;
