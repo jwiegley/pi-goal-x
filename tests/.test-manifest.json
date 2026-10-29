@@ -70,6 +70,7 @@
     "./tests/goal-rpc-dialogs.test.ts",
     "./tests/goal-rpc.test.ts",
     "./tests/goal-runtime-speed.test.ts",
+    "./tests/goal-safe-fs.test.ts",
     "./tests/goal-scheduler-rules.test.ts",
     "./tests/goal-scheduler.test.ts",
     "./tests/goal-service-parts.test.ts",
