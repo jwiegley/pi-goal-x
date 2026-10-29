@@ -44,7 +44,7 @@ const COMMAND_DESCRIPTIONS: Record<GoalCommandId, () => string> = {
 	"goal-list": () => t("List all open goals and the current focus."),
 	"goal-status": () => t("Show the unified goal dashboard (read-only). Append \"verbose\" for full detail or \"health\" for storage/runtime checks."),
 	"goal-refresh": () => t("Re-read goal storage caches (pool, ledger, settings) from disk and report what changed. Picks up external edits to .pi files — no file watchers needed."),
-	"goal-recovery": () => t("Read-only storage/recovery report (malformed goal files, malformed ledger lines, stale locks, orphaned snapshot data). Append \"repair\" to remove stale locks and refresh the pool snapshot after confirmation (with backup)."),
+	"goal-recovery": () => t("Read-only storage/recovery report (malformed goal files and ledger lines, stale locks, orphaned snapshot data, completed goals stranded at active paths). Append \"repair\" to archive stranded completions, remove stale locks and refresh the pool snapshot after confirmation (with backup)."),
 	"goal-focus": () => t("Choose which open goal this session focuses on."),
 	"goal-unfocus": () => t("Stop focusing the current goal (session only; goal stays open)."),
 	"goal-settings": () => t("Goal settings and controls; accepts controls for commands, keys and pause order."),
