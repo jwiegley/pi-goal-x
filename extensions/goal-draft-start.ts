@@ -55,6 +55,23 @@ async function waitForDraftTurn(ctx: ExtensionContext): Promise<void> {
 	await (ctx as ExtensionCommandContext).waitForIdle();
 }
 
+/**
+ * pi-smart-router's level tag for a new goal's drafting prompt: drafting a goal contract is the
+ * session's planning work, so /goal and /sisyphus ask the router for its SUPER level (John,
+ * 2026-11-23). The router reads a tag only as the last token of an idle input, removes it before
+ * the model sees the message, and remembers the level for the runs that follow. The tag is added
+ * only where that router will remove it: smart-router/auto selected and Pi idle. On any other
+ * model it would reach the model as text, on smart-router/local a level without local models is
+ * refused, and a steer's tag is dropped with a warning. A tweak of an existing goal is not tagged.
+ */
+const ROUTER_SUPER_TAG = "#super";
+
+function routerLevelTag(ctx: ExtensionContext, mode: GoalDraftMode): string {
+	if (mode === "tweak" || !ctx.isIdle()) return "";
+	const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+	return model?.provider === "smart-router" && model.id === "auto" ? "\n" + ROUTER_SUPER_TAG : "";
+}
+
 export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionContext, mode: GoalDraftMode, topic: string, targetGoal?: GoalRecord): Promise<void> {
 	const trimmed = topic.trim();
 	const label = mode === "sisyphus" ? t("Sisyphus draft") : mode === "tweak" ? t("Goal tweak draft") : t("Goal draft");
@@ -89,7 +106,7 @@ export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionCo
 		? t("{label} started: {topic}. The agent will clarify, propose a goal and tasks where useful, then ask you to confirm.", { label, topic: trimmed.slice(0, 60) })
 		: t("{label} started. The agent will clarify, propose a goal and tasks where useful, then ask you to confirm.", { label }), "info");
 	const draftSettings = loadGoalSettings(ctx.cwd);
-	const basePrompt = mode === "tweak" ? tweakDraftPrompt(trimmed, targetGoal) : goalDraftingPrompt(trimmed, mode, core.loadedCommands, draftSettings.draftStyle);
+	const basePrompt = mode === "tweak" ? tweakDraftPrompt(trimmed, targetGoal) :  goalDraftingPrompt(trimmed, mode, core.loadedCommands, draftSettings.draftStyle) + routerLevelTag(ctx, mode);
 	const prompt = draftSettings.instructions?.draft ? `${basePrompt}\n\nAdditional instructions from the user:\n${draftSettings.instructions.draft}` : basePrompt;
 	try {
 		await core.loadTools?.();
