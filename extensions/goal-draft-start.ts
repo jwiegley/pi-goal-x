@@ -55,25 +55,11 @@ async function waitForDraftTurn(ctx: ExtensionContext): Promise<void> {
 	await (ctx as ExtensionCommandContext).waitForIdle();
 }
 
-/**
- * pi-smart-router's level tag for a new goal's drafting prompt: drafting a goal contract is the
- * session's planning work, so /goal and /sisyphus ask the router for its SUPER level (John,
- * 2026-11-23). The router reads a tag only as the last token of an idle input, removes it before
- * the model sees the message, and remembers the level for the runs that follow. The tag is added
- * only where that router will remove it: smart-router/auto selected and Pi idle. On any other
- * model it would reach the model as text, on smart-router/local a level without local models is
- * refused, and a steer's tag is dropped with a warning. A tweak of an existing goal is not tagged.
- */
+// pi-smart-router consumes a standalone level tag at the end of an idle input,
+// not inside the quoted topic. It owns tier availability and scope restrictions.
 const ROUTER_SUPER_TAG = "#super";
 
-function routerLevelTag(ctx: ExtensionContext, mode: GoalDraftMode): string {
-	if (mode === "tweak" || !ctx.isIdle()) return "";
-	const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
-	return model?.provider === "smart-router" && model.id === "auto" ? "\n" + ROUTER_SUPER_TAG : "";
-}
-
 export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionContext, mode: GoalDraftMode, topic: string, targetGoal?: GoalRecord): Promise<void> {
-	const trimmed = topic.trim();
 	const label = mode === "sisyphus" ? t("Sisyphus draft") : mode === "tweak" ? t("Goal tweak draft") : t("Goal draft");
 	// A second draft must never silently discard the first.
 	if (activeDraft(core)) {
@@ -91,6 +77,9 @@ export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionCo
 		ctx.ui.notify(t("Replacing the active draft with a new {label}.", { label: label.toLowerCase() }), "warning");
 		clearGoalDrafting(core, ctx);
 	}
+	const routedDraft = mode !== "tweak" && ctx.model?.provider === "smart-router";
+	const topicText = topic.trim();
+	const trimmed = routedDraft ? topicText.replace(/(?:^|\s)#super$/i, "").trimEnd() : topicText;
 	// A tweak confirmation defaults to the target goal's persisted per-goal
 	// auditor setting (skipAuditor); the global `auditor disabled` setting is
 	// only the fallback when the goal has no per-goal value. Confirming a
@@ -106,11 +95,13 @@ export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionCo
 		? t("{label} started: {topic}. The agent will clarify, propose a goal and tasks where useful, then ask you to confirm.", { label, topic: trimmed.slice(0, 60) })
 		: t("{label} started. The agent will clarify, propose a goal and tasks where useful, then ask you to confirm.", { label }), "info");
 	const draftSettings = loadGoalSettings(ctx.cwd);
-	const basePrompt = mode === "tweak" ? tweakDraftPrompt(trimmed, targetGoal) :  goalDraftingPrompt(trimmed, mode, core.loadedCommands, draftSettings.draftStyle) + routerLevelTag(ctx, mode);
+	const basePrompt = mode === "tweak" ? tweakDraftPrompt(trimmed, targetGoal) :  goalDraftingPrompt(trimmed, mode, core.loadedCommands, draftSettings.draftStyle);
 	const prompt = draftSettings.instructions?.draft ? `${basePrompt}\n\nAdditional instructions from the user:\n${draftSettings.instructions.draft}` : basePrompt;
 	try {
 		await core.loadTools?.();
-		core.pi.sendUserMessage(prompt, { deliverAs: ctx.isIdle() ? "followUp" : "steer" });
+		const idle = ctx.isIdle();
+		const tag = routedDraft && idle ? `\n${ROUTER_SUPER_TAG}` : "";
+		core.pi.sendUserMessage(prompt + tag, { deliverAs: idle ? "followUp" : "steer" });
 		if (!canContinueAfterTurn(ctx)) await waitForDraftTurn(ctx);
 	} catch (err) {
 		clearGoalDrafting(core, ctx);
