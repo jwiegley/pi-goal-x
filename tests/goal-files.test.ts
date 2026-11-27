@@ -221,11 +221,14 @@ test("parseGoalFile parses goal without taskList unchanged", () => {
 });
 
 test("refreshActiveGoalPool sees an in-place edit that a plain cold read misses (#178)", () => {
-	const shared = mkdtempSync(path.join(tmpdir(), "pi-goal-shared-"));
-	const ctx = { cwd: mkdtempSync(path.join(tmpdir(), "pi-goal-cwd-")), goalStorageRoot: shared };
+	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-cwd-"));
+	const shared = mkdtempSync(path.join(cwd, "pi-goal-shared-"));
+	const ctx = { cwd, goalStorageRoot: shared };
 	try {
 		const written = writeActiveGoalFile(ctx, createGoal({ objective: "Shared goal", autoContinue: false, sisyphus: false }));
 		const file = path.join(shared, written.activePath!.slice(".pi/goals/".length));
+		readActiveGoalPool(ctx); // Create snapshot metadata before capturing the directory mtime.
+		invalidateGoalPoolCache();
 		assert.equal(readActiveGoalPool(ctx).get(written.id)?.revision, written.revision, "primes the snapshot");
 
 		writeFileSync(file, serializeGoalFile({ ...written, revision: (written.revision ?? 0) + 3 }), "utf8");
