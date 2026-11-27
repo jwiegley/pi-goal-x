@@ -1461,26 +1461,75 @@ test("new drafts on every smart-router model request SUPER as the final token", 
 	}
 });
 
-test("a #super mention inside the topic is not a trailing level tag", async () => {
-	const topic = "Explain #super in the manual, including word#super";
-	const { prompt, seed } = await draftPromptFor("goal", ROUTER_AUTO, true, topic);
-	assert.equal(seed, topic);
-	assert.ok(prompt.includes(topic));
-	assert.ok(prompt.endsWith("\n#super"));
+const ROUTER_TAGS = ["#low", "#l", "#medium", "#m", "#high", "#h", "#super", "#s"] as const;
+
+test("idle goal and sisyphus commands forward every explicit tier tag without storing it", async () => {
+	for (const command of ["goal", "sisyphus"]) {
+		for (const id of ["auto", "work", "personal", "local"]) {
+			for (const tier of ROUTER_TAGS) {
+				for (const raw of [tier, tier.toUpperCase()]) {
+					const { prompt, seed } = await draftPromptFor(command, { provider: "smart-router", id }, true, `Review the plan\n${raw}  `);
+					assert.equal(seed, "Review the plan", `${command} ${id} ${raw}`);
+					assert.ok(prompt.includes("<goal_topic>\nReview the plan\n</goal_topic>"));
+					assert.ok(prompt.endsWith(`\n${tier}`), `${command} ${id} ${raw}`);
+					assert.equal(prompt.split(tier).length, 2, "tag appears only after the generated prompt");
+				}
+			}
+		}
+	}
 });
 
-test("a non-router draft preserves the literal topic without adding a tag", async () => {
-	for (const model of [undefined, { provider: "openai-codex", id: "auto" }, { provider: "omlx-hera", id: "DeepSeek" }]) {
-		const topic = "Document #super";
-		const { prompt, seed } = await draftPromptFor("goal", model, true, topic);
+test("a tag-only command starts an unseeded draft at that tier", async () => {
+	const { prompt, seed } = await draftPromptFor("goal", ROUTER_AUTO, true, "#medium");
+	assert.equal(seed, "");
+	assert.match(prompt, /no topic provided/);
+	assert.ok(prompt.endsWith("\n#medium"));
+});
+test("only a standalone final tier token is routing metadata", async () => {
+	for (const topic of ["Explain #super in the manual, including word#super", "Read about #medium before proceeding", "Leave word#low", "Review #high.", "Review #hashtag"]) {
+		const { prompt, seed } = await draftPromptFor("goal", ROUTER_AUTO, true, topic);
 		assert.equal(seed, topic);
 		assert.ok(prompt.includes(topic));
-		assert.ok(!prompt.endsWith("#super"));
+		assert.ok(prompt.endsWith("\n#super"));
+	}
+});
+
+test("a non-router draft preserves a literal topic without adding a tag", async () => {
+	for (const model of [undefined, { provider: "openai-codex", id: "auto" }, { provider: "omlx-hera", id: "DeepSeek" }]) {
+		for (const tag of ROUTER_TAGS) {
+			const topic = `Document ${tag}`;
+			const { prompt, seed } = await draftPromptFor("goal", model, true, topic);
+			assert.equal(seed, topic);
+			assert.ok(prompt.includes(topic));
+			assert.ok(!prompt.endsWith("\n#super"));
+		}
 	}
 });
 
 test("a router draft sent as a steer does not submit or leak a level tag", async () => {
-	const { prompt, seed } = await draftPromptFor("goal", ROUTER_AUTO, false, "Revise this #SUPER");
-	assert.equal(seed, "Revise this");
-	assert.ok(!/#super/i.test(prompt));
+	for (const command of ["goal", "sisyphus"]) {
+		for (const tag of ROUTER_TAGS) {
+			const { prompt, seed } = await draftPromptFor(command, ROUTER_AUTO, false, `Revise this ${tag.toUpperCase()}`);
+			assert.equal(seed, "Revise this");
+			assert.doesNotMatch(prompt, /#(?:super|high|medium|low|s|h|m|l)\b/i);
+		}
+	}
+});
+
+test("goal tweaks retain literal tier tags without adding router metadata", async () => {
+	const cwd = tempDir("goal-draft-tweak-tag-");
+	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
+	try {
+		const h = createHarness(cwd);
+		await h.sessionStart();
+		(h.ctx as unknown as { model: unknown }).model = ROUTER_AUTO;
+		await h.commands.get("goal-direct")!.handler("Initial objective", h.ctx);
+		await h.commands.get("goal-tweak")!.handler("Make it better #high", h.ctx);
+		const entry = h.entries().reverse().find(e => e.customType === DRAFT_ENTRY);
+		assert.equal((entry?.data as { seed: string } | undefined)?.seed, "Make it better #high");
+		assert.ok(h.messages.at(-1)?.includes("Make it better #high"));
+		assert.ok(!h.messages.at(-1)?.endsWith("\n#super"));
+	} finally {
+		removeDir(cwd);
+	}
 });
