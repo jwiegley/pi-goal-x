@@ -6,7 +6,7 @@ All notable changes to pi-goal-x are documented here.
 
 ### Changed
 
-- New `/goal` and `/sisyphus` drafts request SUPER on all `smart-router` models. A trailing `#super` is a routing instruction, not part of the goal topic. If SUPER is absent, the router silently selects the highest usable tier; if configured but unusable, it names the fallback and the reason. A busy steer gets no tag. Other providers, direct commands, `/goal-tweak`, and goal execution are unchanged.
+- New `/goal` and `/sisyphus` drafts request the highest usable tier on `smart-router` unless the command ends in `#low`, `#medium`, or `#high`; a lower tag uses ordinary strict routing. A trailing tier tag (including `#super` and short aliases) is routing metadata, not part of the goal topic. If SUPER is absent, the router silently selects the highest usable tier; if configured but unusable, it names the fallback and the reason. A busy steer gets no tag. Other providers, direct commands, `/goal-tweak`, and goal execution are unchanged.
 
 ### Fixed
 

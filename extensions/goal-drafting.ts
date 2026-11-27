@@ -182,7 +182,8 @@ export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionCo
 	}
 	const routedDraft = mode !== "tweak" && ctx.model?.provider === "smart-router";
 	const topicText = topic.trim();
-	const trimmed = routedDraft ? topicText.replace(/(?:^|\s)#super$/i, "").trimEnd() : topicText;
+	const topicTag = routedDraft ? topicText.match(/(?:^|\s)(#(?:super|high|medium|low|s|h|m|l))$/i) : null;
+	const trimmed = topicTag === null ? topicText : topicText.slice(0, -topicTag[0].length).trimEnd();
 	// A tweak confirmation defaults to the target goal's persisted per-goal
 	// auditor setting (skipAuditor); the global `auditor disabled` setting is
 	// only the fallback when the goal has no per-goal value. Confirming a
@@ -199,7 +200,7 @@ export async function startGoalDrafting(core: GoalDraftingCore, ctx: ExtensionCo
 		: t("{label} started. The agent will clarify, propose a goal and tasks where useful, then ask you to confirm.", { label }), "info");
 	const idle = ctx.isIdle();
 	const prompt = mode === "tweak" ? tweakDraftPrompt(trimmed, targetGoal) :  goalDraftingPrompt(trimmed, mode, core.loadedCommands, loadGoalSettings(ctx.cwd).draftStyle);
-	const tag = routedDraft && idle ? `\n${ROUTER_SUPER_TAG}` : "";
+	const tag = routedDraft && idle ? `\n${topicTag?.[1]?.toLowerCase() ?? ROUTER_SUPER_TAG}` : "";
 	try {
 		core.pi.sendUserMessage(prompt + tag, { deliverAs: idle ? "followUp" : "steer" });
 	} catch (err) {
