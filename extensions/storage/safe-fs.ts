@@ -396,7 +396,6 @@ export function atomicWriteRegularFile(
 ): void {
 	const parent = path.dirname(filePath);
 	ensureSafeDirectory(root, parent);
-	assertSafeFileAncestors(root, filePath);
 	let priorMode: number | undefined;
 	if (options.replace !== false && process.platform !== "win32") {
 		try {
