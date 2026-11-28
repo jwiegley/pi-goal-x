@@ -632,7 +632,6 @@ export function acquireGoalLock(
 	const ttlMs = opts.staleTtlMs ?? DEFAULT_STALE_TTL_MS;
 	const fileName = `${safeLockName(goalId)}.lock`;
 	const filePath = lockPathForName(ctx, fileName);
-	ensureGoalStorageDirectory(ctx, GOAL_LOCK_DIR);
 
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		if (heldByLiveOwner(ctx, filePath, ttlMs)) {
