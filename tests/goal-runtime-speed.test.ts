@@ -180,7 +180,7 @@ test("only the light shell loads at startup; the engine and its code load when u
 	const root = path.resolve(import.meta.dirname, "../extensions");
 	const loaded = startupFiles(path.join(root, "goal-shell.ts"));
 	const names = new Set([...loaded.keys()].map(file => path.relative(root, file)));
-	for (const lazy of ["goal-engine.ts", "goal-state.ts", "goal-events.ts", "goal-commands.ts", "goal-core-tools.ts", "goal-scheduler.ts", "goal-ledger.ts", path.join("settings", "resolve.ts"), "goal-settings-menu.ts", "goal-rpc.ts"]) {
+	for (const lazy of ["goal-auditor.ts", "goal-status.ts", "goal-recovery.ts", path.join("widgets", "goal-controls-dialog.ts"), "goal-engine.ts", "goal-state.ts", "goal-events.ts", "goal-commands.ts", "goal-core-tools.ts", "goal-scheduler.ts", "goal-ledger.ts", path.join("settings", "resolve.ts"), "goal-settings-menu.ts", "goal-rpc.ts"]) {
 		assert.ok(!names.has(lazy), `${lazy} loads at startup; load it from the engine`);
 	}
 	// jiti compiles about 3-5ms per KB on the first start after an install, so this is the cold-start cost.
