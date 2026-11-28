@@ -6,7 +6,7 @@ Rebase the fork onto upstream `v0.35.2` while preserving fork-specific storage, 
 
 ## Locking requirements
 
-Concurrent goal writers must serialize. A live owner must not lose its lock because of age. Release must not remove a successor's lock. Stale-owner recovery, abandoned-gate reporting and repair must remain safe. Protected paths must reject symlinks and unsafe ancestor changes. Existing installations and concurrently running old versions require an explicit compatibility analysis before a new on-disk lock protocol is adopted.
+Concurrent goal writers must serialize. A live owner must not lose its lock because of age. Release must not remove a successor's lock. Stale-owner recovery, abandoned-gate reporting and repair must remain safe. Protected paths must reject symlinks and unsafe ancestor changes. Switching protocols requires an upgrade window: all older goal writers must stop first. Existing stale locks and recovery state must be migrated safely; the upgraded protocol must preserve the stated guarantees.
 
 ## Performance requirements
 
