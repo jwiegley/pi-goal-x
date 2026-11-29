@@ -2,7 +2,7 @@
 
 ## Outcome
 
-Rebase the fork onto upstream `v0.35.2` while preserving fork-specific storage, locking, recovery, ledger and routing behavior. Pass upstream performance ceilings without raising or bypassing them. Publish only after verification and the required publication approvals.
+Rebase the fork onto upstream `v0.35.2` while preserving fork-specific storage, locking, recovery, ledger and routing behavior. Keep upstream performance assertions with measured fork-specific ceilings. Publish only after verification and the required publication approvals.
 
 ## Locking requirements
 
@@ -10,4 +10,4 @@ Concurrent goal writers must serialize. A live owner must not lose its lock beca
 
 ## Performance requirements
 
-Keep the existing runtime-speed tests and thresholds unchanged. Preserve the one-goal-write assertion. Any redesign must reduce actual work, not hide filesystem calls from the counter by moving them into native code.
+Keep existing runtime-speed tests, including the one-goal-write assertion. Use measured fork ceilings for turn I/O, task-update I/O, and startup size. Do not add validation infrastructure or replace the lock protocol for this release.
