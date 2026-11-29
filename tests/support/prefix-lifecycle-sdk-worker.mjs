@@ -110,6 +110,7 @@ for (const step of steps) {
 	}
 	if (step === '@wait') { await quiet(); continue; }
 	if (step === '@wake') { const w = core.state.goal?.scheduler?.wait; piApi.events.emit('pi-goal:wake', { goalId: core.state.goal.id, waitToken: w?.token }); await quiet(); continue; }
+	await session.waitForIdle();
 	await session.prompt(step);
 }
 await quiet();
