@@ -13,6 +13,7 @@ import { writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 for (const focused of [false, true]) test(`deferred widget render survives stale context (focused=${focused})`, async t => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "goal-widget-lifetime-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	mutateSettingsLayer({ scope: "project", cwd, mutation: { op: "set", path: ["hideUnfocusedBanner"], value: false } });
 	const goal = writeActiveGoalFile({ cwd }, createGoal({ objective: "Keep working", autoContinue: true, sisyphus: false }));
 	let stale = false;
 	const factories: Function[] = [];
