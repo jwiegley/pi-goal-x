@@ -15,6 +15,8 @@ import { GOAL_COMMANDS, parseCommandPaths, type GoalCommands } from "./goal-comm
 import type { GoalCore } from "./goal-state.ts";
 
 /** The custom entry and message types this extension writes to the session. */
+export const LIVE_RETENTION_ENTRY = "pi-goal-live-tails";
+export const DRAFT_ENTRY = "pi-goal-draft";
 export const STATE_ENTRY = "pi-goal-state";
 export const FOCUS_ENTRY = "pi-goal-focus";
 export const GOAL_EVENT_ENTRY = "pi-goal-event";

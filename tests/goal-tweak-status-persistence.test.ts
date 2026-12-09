@@ -325,7 +325,7 @@ for (const dialog of ["tasks", "tweak"] as const) test(`${dialog} confirmation b
 	const pending = dialog === "tasks"
 		? callTaskTool(h, "set_goal_tasks", {tasks: [{id: "two", title: "Proposed task"}]})
 		: runProposal(h, proposalParams("Proposed objective"));
-	assert.ok(h.hasDialog(), "confirmation must be pending before replacement");
+	assert.ok(await h.dialogOpened(), "confirmation must be pending before replacement");
 	const createdAt = new Date(Date.parse(original.createdAt) + 1000).toISOString();
 	writeActiveGoalFile(h.ctx, {...original, objective: "Replacement", createdAt, updatedAt: createdAt});
 	const successor = diskGoal(cwd);

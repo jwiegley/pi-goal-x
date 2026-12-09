@@ -12,7 +12,7 @@ import { POLICY_SUPERSEDED_NOTE, UNKNOWN_SAVED, type LiveTailRetention, type Ret
  * new block records a hash of the history before it. On restore a block is kept only
  * if that history is unchanged, so a compaction, a branch or an edit just starts clean.
  */
-const LIVE_RETENTION_ENTRY = "pi-goal-live-tails";
+import { LIVE_RETENTION_ENTRY } from "./goal-startup.ts";
 
 type Saved = RetainedState["tails"][number];
 type Fresh = RetainedState["lastFresh"];

@@ -11,6 +11,8 @@ import {
 } from "./goal-tool-defs.ts";
 import { configureLocale } from "./i18n/index.ts";
 import { startupSettings, type StartupSettings } from "./goal-startup.ts";
+import { latestActiveCustomEntries } from "./goal-session-entries.ts";
+import { DRAFT_ENTRY, FOCUS_ENTRY, STATE_ENTRY, LIVE_RETENTION_ENTRY } from "./goal-startup.ts";
 import type { GoalEngine } from "./goal-engine.ts";
 
 type Dependencies = { runCompletionAuditor?: typeof runGoalCompletionAuditor };
@@ -28,7 +30,7 @@ const RUN_EVENTS = new Set<GoalEventName>(["before_agent_start", "agent_start", 
 function hasGoalWork(ctx: ExtensionContext, startup: StartupSettings): boolean {
 	if (startup.customGoalsRoot) return true;
 	try {
-		if (ctx.sessionManager.getBranch().some(entry => String((entry as { customType?: unknown }).customType ?? "").startsWith("pi-goal"))) return true;
+		if (latestActiveCustomEntries(ctx.sessionManager, [FOCUS_ENTRY, STATE_ENTRY, DRAFT_ENTRY, GOAL_EVENT_ENTRY, GOAL_AUDIT_ENTRY, LIVE_RETENTION_ENTRY]).size) return true;
 		return fs.readdirSync(path.resolve(ctx.cwd, ".pi/goals")).some(isActiveGoalFileName);
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code !== "ENOENT";
