@@ -136,7 +136,7 @@ test("a goal paused by a user abort sends its next turn on /goal-resume", async 
 		t.mock.timers.tick(50);
 		const abort = new AbortController();
 		abort.abort();
-		const ctx = h.createContext({ ctx: { signal: abort.signal } });
+		const ctx = { ...h.ctx, signal: abort.signal }; // same session; only the run's abort signal changed
 		await h.emit("agent_start", {}, ctx);
 		await h.emit("turn_end", { message: { role: "assistant", content: [], stopReason: "aborted", usage: { input: 1, output: 1 } } }, ctx);
 		await h.emit("agent_end", { messages: [] }, ctx);
