@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandHint, commandInstructions } from "./goal-controls.ts";
 import { buildPostCompactionGoalDelta } from "./goal-compaction.ts";
-import { latestAuditorResultForGoal, goalRuntimeEvents, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { latestAuditorResultForGoal, goalRuntimeEvents, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { shouldInjectPostCompactReminder } from "./goal-policy.ts";
 import { formatTokenValue } from "./goal-display.ts";
 import { modelBudgetLine, budgetRemaining } from "./goal-accounting.ts";
@@ -10,24 +10,8 @@ import type { GoalRecord } from "./goal-record.ts";
 import { otherOpenGoalCount } from "./goal-pool.ts";
 import { hasActiveDraft } from "./goal-drafting.ts";
 import { GOAL_ENDED_STATE, GOAL_ON_HOLD_STATE } from "./goal-live-retention.ts";
-import type {
-	GoalContinuationControl,
-	GoalFocusedGoalAccess,
-	GoalLoadedCommands,
-	GoalPoolAccess,
-	RuntimeSlice,
-	SchedulerSlice,
-	WatchSlice,
-} from "./goal-core-types.ts";
-
-/** What building the model-facing goal state reads. */
-export type GoalContextCore = GoalFocusedGoalAccess &
-	GoalPoolAccess &
-	GoalLoadedCommands &
-	Pick<GoalContinuationControl, "isActionableContinuationGoal"> &
-	RuntimeSlice<"clearPostCompactReminder" | "consumePostBudgetReminder" | "getCheckpointGoalId" | "isPostCompactReminderPending"> &
-	SchedulerSlice<"isDenied"> &
-	WatchSlice<"checkStall">;
+import type { GoalContextCore, GoalContextParts } from "./goal-context-types.ts";
+export type { GoalContextCore } from "./goal-context-types.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
 import {
 	goalPromptParts,
@@ -36,25 +20,6 @@ import {
 	untrustedObjectiveBlock,
 } from "./prompts/goal-prompts.ts";
 
-/**
- * The model-facing goal state for one request, split by how often it changes:
- * the policy (kept in history, appended when it changes), the task list
- * (kept, appended when it changes), and request-only text sent with every
- * request and never kept: usage, scheduling, notes and one-shot reminders.
- */
-interface GoalContextParts {
-	state: string;
-	counters?: string;
-	ephemeral?: string;
-	/** Which goal this is about. A different scope starts the retained prefix over. Left out when the text stands in for a goal. */
-	scope?: string;
-	/** Stands in for a goal (stale checkpoint, unfocused goals, no goal). The goal that follows needs no reset. */
-	interim?: boolean;
-	/** Say nothing unless goal blocks were already sent. */
-	onlyIfSent?: boolean;
-	/** The provider keeps everything it is sent, so no request may end with text the next one drops. */
-	replayed?: boolean;
-}
 
 /**
  * Providers that replay Pi's history into a session which keeps every message

@@ -1,4 +1,4 @@
-import { appendGoalEvent, appendGoalEvents, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { appendGoalEvent, appendGoalEvents, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import type { GoalDiagnostic, GoalServiceContext } from "./goal-service-types.ts";
 
 /** Append one batch once; an ambiguous failure must never be retried per event. */

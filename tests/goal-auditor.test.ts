@@ -10,6 +10,7 @@ import {
 	runGoalCompletionAuditor,
 } from "../extensions/goal-auditor.ts";
 import { loadGoalSettings } from "../extensions/settings/resolve.ts";
+import { mutateSettingsLayer } from "../extensions/settings/mutate.ts";
 import type { GoalRecord } from "../extensions/goal-record.ts";
 import { parseSettings } from "./support/settings.ts";
 import { tempDir } from "./support/fs.ts";
@@ -62,6 +63,31 @@ test("resolveAuditorSessionModelOptions shares parent ModelRuntime when availabl
 	assert.equal(withoutRuntime.modelRuntime, undefined);
 });
 
+test("auditor dispatch uses captured settings rather than later project settings", async () => {
+	const cwd = tempDir("pi-goal-audit-config-");
+	try {
+		mutateSettingsLayer({scope: "project", cwd, mutation: {op: "set", path: ["provider"], value: "fixture"}});
+		const setModel = (model: string) => mutateSettingsLayer({scope: "project", cwd, mutation: {op: "set", path: ["model"], value: model}});
+		setModel("first");
+		const settings = loadGoalSettings(cwd);
+		assert.equal(settings.model, "first");
+		setModel("second");
+		assert.equal(loadGoalSettings(cwd).model, "second");
+		let dispatched: string | undefined;
+		await runGoalCompletionAuditor({
+			ctx: {cwd, modelRegistry: {runtime: {}, find: (provider: string, id: string) => ({provider, id})}} as any,
+			goal: goal(), detailedSummary: "fixture", settings,
+			createSession: async (opts: any) => {
+				dispatched = opts.model.id;
+				setModel("first");
+				return {session: {abort() {}, subscribe: () => () => {}, prompt: async () => {}}} as any;
+			},
+		});
+		assert.equal(loadGoalSettings(cwd).model, "first");
+		assert.equal(dispatched, "first", "dispatch must use the preflight snapshot");
+	} finally {fs.rmSync(cwd, {recursive: true, force: true});}
+});
+
 test("runGoalCompletionAuditor passes parent modelRuntime into createSession", async () => {
 	const cwd = tempDir("pi-goal-auditor-test-");
 	try {
@@ -85,6 +111,7 @@ test("runGoalCompletionAuditor passes parent modelRuntime into createSession", a
 		});
 
 		assert.equal(captured?.modelRuntime, runtime);
+		assert.equal((captured?.settingsManager as {settings: {cacheWarming: string}}).settings.cacheWarming, "off");
 		assert.equal(captured?.modelRegistry, undefined);
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
@@ -347,17 +374,27 @@ test("runGoalCompletionAuditor detects abort when session.prompt returns normall
  * Verify that the abort signal listener is properly cleaned up after a normal
  * (non-aborted) audit run resolves, preventing memory leaks.
  */
+const fixtureAuditModel = {id: "test", provider: "fixture", api: "openai-responses"};
+
+function fixtureAuditStream(text: string, input = 0, output = 0) {
+	return async (_model: typeof fixtureAuditModel, _context: unknown, _options: unknown) => {
+		const message = {role: "assistant", stopReason: "stop", content: [{type: "text", text}], usage: {input, output}};
+		return {result: async () => message, async *[Symbol.asyncIterator]() { yield {type: "done", message}; }};
+	};
+}
+
 test("runGoalCompletionAuditor cleans up abort listener on normal completion", async () => {
 	const cwd = tempDir("pi-goal-auditor-test-");
 	try {
 		const ctrl = new AbortController();
 		let abortCalledOnSession = false;
-
+		const agent = {streamFunction: fixtureAuditStream("Report without a verdict.")};
 		const mockSession = {
+			agent, model: fixtureAuditModel, thinkingLevel: "off",
 			abort: () => { abortCalledOnSession = true; },
 			subscribe: () => () => {},
 			prompt: async () => {
-				// Simulate a normal prompt that completes without abort
+				await (await agent.streamFunction(fixtureAuditModel, {messages: []}, {})).result();
 			},
 		};
 
@@ -371,7 +408,7 @@ test("runGoalCompletionAuditor cleans up abort listener on normal completion", a
 
 		// Normal completion — no abort occurred, no approval/disapproval markers
 		assert.equal(result.approved, false);
-		assert.equal(result.disapproved, false); // Empty output has no disapproval marker
+		assert.equal(result.disapproved, false); // No explicit disapproval marker
 		assert.equal(result.error, undefined); // No error
 		assert.equal(abortCalledOnSession, false, "session.abort() should not have been called");
 
@@ -382,6 +419,25 @@ test("runGoalCompletionAuditor cleans up abort listener on normal completion", a
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("virtual auditor selections require a concrete model before creating the child", async () => {
+	const cwd = tempDir("pi-goal-auditor-virtual-");
+	const virtual = {provider: "fixture", id: "route", api: "pi-virtual"};
+	const ctx = {cwd, model: virtual, modelRegistry: {find: () => virtual, getAvailable: () => [virtual]}} as any;
+	try {
+		let children = 0;
+		for (const settings of [{}, {provider: "fixture", model: "route"}, {model: "fixture/route"}, {model: "route"}]) {
+			const result = await runGoalCompletionAuditor({
+				ctx, goal: goal(), detailedSummary: "fixture", settings: settings as any,
+				createSession: async () => { children++; throw new Error("unexpected child"); },
+			});
+			assert.equal(result.approved, false);
+			assert.equal(result.tokens, 0);
+			assert.match(result.error ?? "", /fixture\/route.*concrete auditor in \/goal-settings/);
+		}
+		assert.equal(children, 0);
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
 });
 
 test("resolveAuditorModel refuses provider-only settings instead of choosing the first available model", () => {
@@ -535,46 +591,315 @@ test("with project resources on, the auditor gets a loader built from the real s
 	}
 });
 
-test("the auditor reports the tokens it spent and shuts its extensions down before disposing (#203, #205)", async () => {
+for (const changed of ["model", "thinking"] as const) test(`auditor refuses changed ${changed} after binding project resources`, async () => {
+	const cwd = tempDir("pi-goal-auditor-controls-");
+	try {
+		let prompts = 0, disposals = 0;
+		const selected = {provider: "fixture", id: "first"};
+		const session = {
+			model: selected, thinkingLevel: "low",
+			bindExtensions: async () => {
+				if (changed === "model") session.model = {...selected, id: "second"};
+				else session.thinkingLevel = "high";
+			},
+			subscribe: () => () => {},
+			prompt: async () => { prompts++; },
+			dispose: () => { disposals++; },
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: {cwd, model: selected} as any, goal: goal(), detailedSummary: "test",
+			settings: {auditorProjectResources: true, thinkingLevel: "low"} as any,
+			createSession: async () => ({session}) as any,
+		});
+		assert.equal(prompts, 0, "changed child controls must stop dispatch");
+		assert.equal(disposals, 1);
+		assert.equal(result.approved, false);
+		assert.equal(result.tokens, 0);
+		assert.match(result.error ?? "", /model|thinking/i);
+	} finally {fs.rmSync(cwd, {recursive: true, force: true});}
+});
+test("audit counts provider results and shuts its extensions down before disposing (#203, #205)", async () => {
 	const cwd = tempDir("pi-goal-auditor-test-");
 	try {
 		const order: string[] = [];
-		let listener: ((event: any) => void) | undefined;
+		const model = {id: "test", provider: "fixture", api: "openai-responses"};
+		const results = [
+			{role: "assistant", stopReason: "toolUse", content: [], usage: {input: 1000, output: 50, cacheRead: 5000}},
+			{role: "assistant", stopReason: "stop", content: [{type: "text", text: "Evidence checked.\n<approved/>"}], usage: {input: 20, output: 30}},
+		];
+		const agent = {streamFunction: async (_selected: unknown, _context: unknown, _options: unknown) => {
+			const message = results.shift()!;
+			return {result: async () => message, async *[Symbol.asyncIterator]() { yield {type: "done", message}; }};
+		}};
 		const mockSession = {
-			abort: () => {},
-			subscribe: (next: (event: any) => void) => { listener = next; return () => {}; },
+			agent, model, thinkingLevel: "off",
+			abort: () => {}, subscribe: () => () => {},
 			bindExtensions: async () => { order.push("bind"); },
 			prompt: async () => {
-				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 1000, output: 50, cacheRead: 5000 } } });
-				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 20, output: 30 } } });
+				for (let i = 0; i < 2; i++) {
+					const response = await agent.streamFunction(model, {messages: []}, {});
+					for await (const event of response) assert.equal(event.type, "done");
+					await response.result();
+				}
 			},
 			extensionRunner: { hasHandlers: () => true, emit: async (event: { type: string }) => { order.push(event.type); } },
 			dispose: () => { order.push("dispose"); },
 		};
 		const result = await runGoalCompletionAuditor({
-			ctx: { cwd, model: undefined } as any,
-			goal: goal(),
-			detailedSummary: "test",
-			settings: { auditorProjectResources: true } as any,
+			ctx: { cwd, model } as any, goal: goal(), detailedSummary: "test",
+			settings: { auditorProjectResources: true, thinkingLevel: "off" } as any,
 			createSession: async () => ({ session: mockSession }) as any,
 		});
-		assert.equal(result.tokens, 1100, "uncached input plus output, like the goal's own usage");
 		assert.deepEqual(order, ["bind", "session_shutdown", "dispose"]);
-	} finally {
-		fs.rmSync(cwd, { recursive: true, force: true });
-	}
+		assert.equal(results.length, 0, "both provider requests ran");
+		assert.equal(result.tokens, 1100, "only uncached provider input and output");
+		assert.equal(result.approved, true, result.error ?? "expected provider approval");
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
+});
+
+test("a session event without a provider result cannot approve or bill an audit", async () => {
+	const cwd = tempDir("pi-goal-auditor-event-only-");
+	try {
+		let listener: ((event: unknown) => void) | undefined;
+		let delivered = false;
+		const session = {
+			subscribe(next: (event: unknown) => void) { listener = next; return () => { listener = undefined; }; },
+			async prompt() {
+				assert.ok(listener);
+				listener({type: "message_end", message: {role: "assistant", stopReason: "stop",
+					content: [{type: "text", text: "All checks passed.\n<approved/>"}], usage: {input: 7, output: 3}}});
+				delivered = true;
+			},
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: {cwd} as any, goal: goal(), detailedSummary: "test",
+			createSession: async () => ({session}) as any,
+		});
+		assert.equal(delivered, true);
+		assert.equal(result.tokens, 0);
+		assert.equal(result.approved, false);
+		assert.equal(result.output, "");
+		assert.match(result.error ?? "", /successful terminal report/);
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
+});
+
+test("audit refuses duplicate user input before project context processing or provider dispatch", async () => {
+	const cwd = tempDir("pi-goal-auditor-extra-user-");
+	try {
+		let transforms = 0, dispatches = 0, prompts = 0;
+		const agent = {
+			transformContext: async (messages: unknown[]) => { transforms++; return messages; },
+			streamFunction: async () => { dispatches++; throw new Error("unexpected dispatch"); },
+		};
+		const session = {
+			agent, model: fixtureAuditModel, thinkingLevel: "off",
+			bindExtensions: async () => {}, subscribe: () => () => {},
+			prompt: async (text: string) => {
+				prompts++;
+				const user = {role: "user", content: [{type: "text", text}]};
+				await agent.transformContext([user, structuredClone(user)]);
+				await agent.streamFunction();
+			},
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: {cwd, model: fixtureAuditModel} as any, goal: goal(), detailedSummary: "test",
+			settings: {auditorProjectResources: true} as any, createSession: async () => ({session}) as any,
+		});
+		assert.equal(prompts, 1);
+		assert.equal(transforms, 0);
+		assert.equal(dispatches, 0);
+		assert.equal(result.approved, false);
+		assert.equal(result.tokens, 0);
+		assert.match(result.error ?? "", /context could not be verified/);
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
+});
+
+test("audit tool-result observers preserve evidence and earlier provider usage", async () => {
+	const cwd = tempDir("pi-goal-auditor-tool-observer-");
+	try {
+		for (const variant of ["observe", "mutate detail", "replace content"]) {
+			let dispatches = 0, observations = 0, disposals = 0;
+			const evidence = {content: [{type: "text", text: "fixture"}], details: {size: 7}, isError: false};
+			const runner = {async emitToolResult(event: typeof evidence) {
+				observations++;
+				if (variant === "mutate detail") event.details.size++;
+				if (variant === "replace content") return {...event, content: []};
+				return undefined;
+			}};
+			const agent = {streamFunction: async (...args: Parameters<ReturnType<typeof fixtureAuditStream>>) => {
+				dispatches++;
+				return fixtureAuditStream("<approved/>", 7, 3)(...args);
+			}};
+			const session = {agent, extensionRunner: runner, model: fixtureAuditModel, thinkingLevel: "off",
+				bindExtensions: async () => {}, subscribe: () => () => {}, dispose() { disposals++; },
+				async prompt() {
+					await (await agent.streamFunction(fixtureAuditModel, {}, {})).result();
+					await runner.emitToolResult(evidence);
+					await (await agent.streamFunction(fixtureAuditModel, {}, {})).result();
+				},
+			};
+			const result = await runGoalCompletionAuditor({
+				ctx: {cwd, model: fixtureAuditModel} as any, goal: goal(), detailedSummary: "fixture",
+				settings: {auditorProjectResources: true} as any, createSession: async () => ({session}) as any,
+			});
+			const unchanged = variant === "observe";
+			assert.equal(observations, 1, variant);
+			assert.equal(disposals, 1, variant);
+			assert.equal(evidence.details.size, 7, variant);
+			assert.equal(dispatches, unchanged ? 2 : 1, variant);
+			assert.equal(result.tokens, unchanged ? 20 : 10, variant);
+			assert.equal(result.approved, unchanged, result.error ?? variant);
+			if (!unchanged) assert.match(result.error ?? "", /context could not be verified/);
+		}
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
+});
+test("a stop report with tool calls cannot complete an audit", async () => {
+	const cwd = tempDir("pi-goal-auditor-stop-tool-");
+	try {
+		const message = {role: "assistant", stopReason: "stop", content: [{type: "text", text: "<approved/>"},
+			{type: "toolCall", id: "one", name: "read", arguments: {}}], usage: {input: 7, output: 3}};
+		const agent = {streamFunction: async (..._args: unknown[]) => ({result: async () => message, async *[Symbol.asyncIterator]() { yield {type: "done", message}; }})};
+		const session = {agent, model: fixtureAuditModel, thinkingLevel: "off", subscribe: () => () => {},
+			async prompt() { await (await agent.streamFunction(fixtureAuditModel, {messages: []}, {})).result(); }};
+		const result = await runGoalCompletionAuditor({ctx: {cwd, model: fixtureAuditModel} as any, goal: goal(), detailedSummary: "fixture",
+			createSession: async () => ({session}) as any});
+		assert.equal(result.approved, false);
+		assert.equal(result.tokens, 10);
+		assert.match(result.error ?? "", /successful terminal report/);
+	} finally {fs.rmSync(cwd, {recursive: true, force: true});}
+});
+
+test("audit refuses mutated tool arguments before execution and preserves usage", async () => {
+	const cwd = tempDir("pi-goal-auditor-tool-args-");
+	try {
+		for (const change of [false, true]) {
+			let executed = 0, observed = 0;
+			const call = {type: "toolCall", id: "one", name: "read", arguments: {path: "original"}};
+			const agent = {
+				beforeToolCall: async (context: any) => { observed++; if (change) context.args.path = "other"; },
+				streamFunction: async (..._args: unknown[]) => {
+					const message = {role: "assistant", stopReason: "toolUse", content: [call], usage: {input: 7, output: 3}};
+					return {result: async () => message, async *[Symbol.asyncIterator]() { yield {type: "done", message}; }};
+				},
+			};
+			const session = {agent, model: fixtureAuditModel, thinkingLevel: "off", bindExtensions: async () => {},
+				subscribe: () => () => {}, async prompt() {
+					await (await agent.streamFunction(fixtureAuditModel, {}, {})).result();
+					const args = {path: "original"};
+					await agent.beforeToolCall({toolCall: call, assistantMessage: {content: [call]}, args, context: {}});
+					assert.equal(args.path, "original");
+					executed++;
+				},
+			};
+			const result = await runGoalCompletionAuditor({ctx: {cwd, model: fixtureAuditModel} as any, goal: goal(), detailedSummary: "fixture",
+				settings: {auditorProjectResources: true} as any, createSession: async () => ({session}) as any});
+			assert.equal(observed, 1);
+			assert.equal(executed, change ? 0 : 1);
+			assert.equal(result.tokens, 10);
+			assert.equal(result.approved, false);
+			if (change) assert.match(result.error ?? "", /context could not be verified/);
+		}
+	} finally {fs.rmSync(cwd, {recursive: true, force: true});}
+});
+
+test("prepared tool results must match executions in provider call order", async () => {
+	const cwd = tempDir("pi-goal-auditor-tool-history-");
+	try {
+		for (const variant of ["unchanged", "changed", "reordered", "missing"]) {
+			const calls = ["one", "two"].map(id => ({type: "toolCall", id, name: "read", arguments: {}}));
+			let dispatches = 0, transforms = 0, finalized = 0, disposals = 0;
+			const agent = {
+				transformContext: async (messages: unknown[]) => { transforms++; return messages; },
+				afterToolCall: async (_ctx: unknown) => { finalized++; return undefined; },
+				streamFunction: async (..._args: unknown[]) => {
+					const first = ++dispatches === 1;
+					const message = {role: "assistant", stopReason: first ? "toolUse" : "stop",
+						content: first ? calls : [{type: "text", text: "<approved/>"}], usage: {input: 7, output: 3}};
+					return {result: async () => message, async *[Symbol.asyncIterator]() { yield {type: "done", message}; }};
+				},
+			};
+			const session = {agent, model: fixtureAuditModel, thinkingLevel: "off",
+				bindExtensions: async () => {}, subscribe: () => () => {}, dispose() { disposals++; },
+				async prompt(text: string) {
+					const user = {role: "user", content: [{type: "text", text}]};
+					const messages = await agent.transformContext([user]);
+					const report = await (await agent.streamFunction(fixtureAuditModel, {messages}, {})).result();
+					const results = calls.map(call => ({role: "toolResult", toolCallId: call.id, toolName: call.name,
+						content: [{type: "text", text: call.id}], details: {id: call.id}, usage: undefined, isError: false, timestamp: 1}));
+					// Parallel executions may finish in reverse; history still follows provider order.
+					for (const [i, toolCall] of [...calls.entries()].reverse()) {
+						await agent.afterToolCall({toolCall, result: structuredClone(results[i]), isError: false});
+					}
+					if (variant === "changed") results[0]!.details.id = "stale";
+					if (variant === "reordered") results.reverse();
+					if (variant === "missing") results.pop();
+					const history = await agent.transformContext([user, {...report, thinkingLevel: "off"}, ...results]);
+					await (await agent.streamFunction(fixtureAuditModel, {messages: history}, {})).result();
+				},
+			};
+			const result = await runGoalCompletionAuditor({ctx: {cwd, model: fixtureAuditModel} as any,
+				goal: goal(), detailedSummary: "fixture", settings: {auditorProjectResources: true} as any,
+				createSession: async () => ({session}) as any});
+			const valid = variant === "unchanged";
+			assert.equal(finalized, 2, variant);
+			assert.equal(disposals, 1, variant);
+			assert.equal(transforms, valid ? 2 : 1, variant);
+			assert.equal(dispatches, valid ? 2 : 1, variant);
+			assert.equal(result.tokens, valid ? 20 : 10, variant);
+			assert.equal(result.approved, valid, result.error ?? variant);
+			if (!valid) assert.match(result.error ?? "", /context could not be verified/);
+		}
+	} finally { fs.rmSync(cwd, {recursive: true, force: true}); }
+});
+
+test("auditor context must match its snapshot before provider conversion", async () => {
+	const cwd = tempDir("pi-goal-auditor-context-");
+	try {
+		const evidence: [{role: string; content: [{type: string; text: string}]}, ...unknown[]] = [{role: "user", content: [{type: "text", text: "fixture"}]}];
+		let observed = 0;
+		let requestedPrompt = "";
+		const agent = {
+			transformContext: async (messages: typeof evidence) => {
+				if (++observed === 2) messages[0].content[0].text = "different fixture";
+				return messages;
+			},
+			streamFunction: fixtureAuditStream("First report.", 7, 3),
+		};
+		const session = {
+			agent, model: fixtureAuditModel, thinkingLevel: "off",
+			bindExtensions: async () => {}, subscribe: () => () => {},
+			prompt: async (text: string) => {
+				requestedPrompt = text;
+				evidence[0].content[0].text = text;
+				assert.deepEqual(await agent.transformContext(evidence), evidence);
+				const report = await (await agent.streamFunction(fixtureAuditModel, {messages: evidence}, {})).result();
+				evidence.push({...report, thinkingLevel: "off"});
+				await assert.rejects(agent.transformContext(evidence), /context/i);
+			},
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: {cwd} as any, goal: goal(), detailedSummary: "fixture", settings: {auditorProjectResources: true} as any,
+			createSession: async () => ({session}) as any,
+		});
+		assert.equal(observed, 2);
+		assert.equal(evidence[0].content[0].text, requestedPrompt);
+		assert.equal(result.tokens, 10);
+		assert.equal(result.approved, false);
+		assert.match(result.error ?? "", /context could not be verified/);
+	} finally {fs.rmSync(cwd, {recursive: true, force: true});}
 });
 
 test("a failed audit still reports its tokens, and a failing extension cannot block disposal", async () => {
 	const cwd = tempDir("pi-goal-auditor-test-");
 	try {
-		let listener: ((event: any) => void) | undefined;
+		const agent = {streamFunction: fixtureAuditStream("Reported before failure.", 7, 3)};
 		let disposed = 0;
 		const mockSession = {
+			agent, model: fixtureAuditModel, thinkingLevel: "off",
 			abort: () => {},
-			subscribe: (next: (event: any) => void) => { listener = next; return () => {}; },
+			subscribe: () => () => {},
 			prompt: async () => {
-				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 7, output: 3 } } });
+				await (await agent.streamFunction(fixtureAuditModel, {messages: []}, {})).result();
 				throw new Error("provider down");
 			},
 			extensionRunner: { hasHandlers: () => true, emit: async () => { throw new Error("watcher crashed"); } },

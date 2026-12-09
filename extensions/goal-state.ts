@@ -120,6 +120,12 @@ export function createGoalCore(
 			if (goal.status !== "active" || !goal.autoContinue) clearContinuationState();
 			if (goal.status !== "active") clearActiveAccounting();
 		},
+		onBufferedBudgetLimit: () => {
+			runtime.armPostBudgetReminder();
+			clearContinuationState();
+			clearActiveAccounting();
+		},
+		onExternalUsageRecovered: (_goal, ctx) => progress.onExternalUsageRecovered(ctx as unknown as ExtensionContext),
 		onFocusChanged: () => {
 			clearContinuationState();
 			clearActiveAccounting();
@@ -221,7 +227,7 @@ export function createGoalCore(
 			if (installToolProfile(pi, tasksEnabled)) session.tasksEnabled = tasksEnabled;
 		},
 		armFocusedContinuation: ctx => {
-			progress.begin();
+			progress.begin(ctx);
 			if (session.goal?.status === "active" && session.goal.autoContinue) scheduler.schedule(ctx);
 		},
 		pauseActiveGoal: ctx => lifecycle.pause(ctx),

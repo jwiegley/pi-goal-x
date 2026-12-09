@@ -6,7 +6,7 @@ import {
 } from "../goal-display.ts";
 import type { GoalRecord, GoalTaskList } from "../goal-record.ts";
 import type { GoalDashboardKeybindings, GoalSettings } from "../settings/schema.ts";
-import type { GoalLedgerEvent } from "../goal-ledger.ts";
+import type { GoalLedgerEvent } from "../goal-ledger-core.ts";
 import { deriveGoalDashboardModel, type GoalDashboardModel } from "./goal-dashboard-model.ts";
 import { expandedTaskViewportRows } from "./task-viewport.ts";
 import {

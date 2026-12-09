@@ -44,7 +44,7 @@ test("goal paths: only direct children of the goal directories are kept", () => 
 
 test("snapshotMatchesNames compares the active goal file names only", () => {
 	const goal = createGoal({ objective: "Snap", autoContinue: true, sisyphus: false });
-	const snapshot = { version: 1 as const, dirMtimeMs: 1, goals: [{ ...goal, activePath: ".pi/goals/active_goal_1_a.md" }] };
+	const snapshot = { version: 3 as const, legacy: false, generation: "fixture", files: {}, dirMtimeMs: 1, goals: [{ ...goal, activePath: ".pi/goals/active_goal_1_a.md" }] };
 	assert.ok(snapshotMatchesNames(["active_goal_1_a.md", "goal_events.jsonl", ".locks"], snapshot));
 	assert.ok(!snapshotMatchesNames(["goal_events.jsonl"], snapshot));
 	assert.ok(!snapshotMatchesNames(["active_goal_1_a.md", "active_goal_2_b.md"], snapshot));

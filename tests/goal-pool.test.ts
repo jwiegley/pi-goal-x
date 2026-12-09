@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
+import { buildGoalListText } from "../extensions/goal-detail.ts";
 import { createGoal, type GoalRecord } from "../extensions/goal-record.ts";
 import {
-	buildGoalListText,
 	buildUnfocusedOpenGoalsSummary,
 	focusedGoalFromPool,
 	goalSelectorLabel,

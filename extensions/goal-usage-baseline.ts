@@ -27,11 +27,11 @@ export function addUsage(usage: GoalUsage, delta: UsageDelta): GoalUsage {
  * of the local usage being dropped.
  */
 export class UsageBaseline {
-	private last: { goalId: string; tokensUsed: number; activeSeconds: number } | null = null;
+	private last: Pick<GoalRecord, "id" | "createdAt"> & GoalUsage | null = null;
 
 	/** Record the usage value the focused goal's in-memory accounting builds on. */
-	track(goalId: string, usage: GoalUsage): void {
-		this.last = { goalId, tokensUsed: usage.tokensUsed, activeSeconds: usage.activeSeconds };
+	track(goal: GoalRecord): void {
+		this.last = { id: goal.id, createdAt: goal.createdAt, ...goal.usage };
 	}
 
 	/**
@@ -40,7 +40,8 @@ export class UsageBaseline {
 	 * persisted or reconciled it).
 	 */
 	deltaFor(current: GoalRecord, disk: GoalRecord): UsageDelta {
-		const baseline = this.last?.goalId === current.id
+		if (current.id !== disk.id || current.createdAt !== disk.createdAt) return { tokens: 0, seconds: 0 };
+		const baseline = this.last?.id === current.id && this.last.createdAt === current.createdAt
 			? { tokensUsed: this.last.tokensUsed, activeSeconds: this.last.activeSeconds }
 			: disk.usage;
 		return usageSince(current.usage, baseline);

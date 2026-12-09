@@ -51,11 +51,13 @@ test("indexed hosts answer each latest-entry query without reading the branch", 
 	assert.deepEqual(latest.get(STATE_ENTRY)?.data, { goal: { objective: "legacy" } });
 });
 
-test("indexed hosts consider only the newest entry of each type", () => {
-	const calls: Array<{ customType: string; options: unknown }> = [];
+test("indexed hosts fall back to the previous valid entry when the newest is malformed", () => {
 	const entries = [custom(FOCUS_ENTRY, { version: 1, focusedGoalId: "valid" }), custom(FOCUS_ENTRY, "malformed")];
-	const latest = latestActiveCustomEntries(indexedManager(entries, calls), [FOCUS_ENTRY], (_type, entry) => typeof entry.data === "object");
-	assert.equal(latest.has(FOCUS_ENTRY), false);
+	let branchReads = 0;
+	const manager = {getBranch: () => { branchReads++; return entries; }, getLatestCustomEntry: () => entries.at(-1)} as unknown as Manager;
+	const latest = latestActiveCustomEntries(manager, [FOCUS_ENTRY], (_type, entry) => typeof entry.data === "object");
+	assert.deepEqual(latest.get(FOCUS_ENTRY)?.data, {version: 1, focusedGoalId: "valid"});
+	assert.equal(branchReads, 1);
 });
 
 test("hosts without the query fall back to one early-stopping reverse branch scan", () => {

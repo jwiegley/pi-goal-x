@@ -1,5 +1,6 @@
 /** Every event that can be appended to the goal ledger (one JSON object per line). */
 export type GoalLedgerEvent =
+	| { type: "ledger_event_omitted"; goalId: string; createdAt: string; eventType: string; omissionId: string; reason: "encoding" | "line_size"; at: string }
 	| { type: "goal_created"; goalId: string; objective: string; sisyphus: boolean; autoContinue: boolean; at: string }
 	| { type: "goal_focused"; goalId: string; reason: string; at: string }
 	| { type: "goal_unfocused"; reason: string; at: string }

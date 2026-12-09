@@ -1,4 +1,4 @@
-import { goalStorageContext, type GoalStorageContext } from "./storage/goal-root.ts";
+import { goalStorageContext, goalStorageRoot, type GoalStorageContext } from "./storage/goal-root.ts";
 import { commandHint, commandInstructions } from "./goal-controls.ts";
 import { FIVE_GOAL_TOOLS, registerGoalRpc } from "./goal-startup.ts";
 import { cacheGoalHistory } from "./goal-prompt-cache.ts";
@@ -16,7 +16,7 @@ import {
 	isErrorAssistantMessage,
 	isMeaningfulProgressToolCall,
 } from "./goal-format.ts";
-import { invalidateGoalLedgerCache, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { invalidateGoalLedgerCache, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { shouldArmPostCompactReminder } from "./goal-policy.ts";
 import { invalidateGoalSettingsCache } from "./settings/files.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
@@ -25,72 +25,15 @@ import { asRecord, nowIso, type AssistantMessageLike, type GoalRecord } from "./
 import { goalSelectorLabel, otherOpenGoalCount } from "./goal-pool.ts";
 import { invalidateGoalPoolCache } from "./storage/goal-files.ts";
 import { checkpointTriggerPrompt } from "./prompts/goal-prompts.ts";
-import { consumeOracleFollowupMarker, hasPendingOracleAdviceForFocusedGoal } from "./goal-oracle.ts";
+import { consumeOracleFollowupMarker } from "./goal-oracle.ts";
 import { sharedLiveRetention } from "./goal-live-retention.ts";
 import { sharedRequestTrace } from "./goal-request-trace.ts";
-import { goalContextParts } from "./goal-context-parts.ts";
 import { restoreLiveTails, saveLiveTails } from "./goal-live-persist.ts";
 import { clearGoalDrafting, hasActiveDraft, rehydrateDraft } from "./goal-drafting.ts";
 import { syncTerminalInputPause } from "./goal-terminal-input.ts";
-import type { GoalContextCore } from "./goal-context-parts.ts";
-import type {
-	FocusSlice,
-	GoalAuditQueue,
-	GoalContinuationControl,
-	GoalControlWarnings,
-	GoalDiskSync,
-	GoalLoadedCommands,
-	GoalModalAccess,
-	GoalRunControl,
-	GoalSessionHandles,
-	GoalToolProfile,
-	GoalUiRefresh,
-	HostSlice,
-	InterruptionSlice,
-	LifecycleSlice,
-	ProgressSlice,
-	RuntimeSlice,
-	SchedulerSlice,
-	ServiceSlice,
-	StateSlice,
-	ViewSlice,
-	WatchSlice,
-} from "./goal-core-types.ts";
-import type { TerminalInputCore } from "./goal-terminal-input.ts";
-
-/** What the host event handlers read and change. */
-export type GoalEventsCore = GoalContextCore &
-	TerminalInputCore &
-	GoalAuditQueue &
-	GoalContinuationControl &
-	GoalControlWarnings &
-	GoalDiskSync &
-	GoalLoadedCommands &
-	GoalModalAccess &
-	GoalRunControl &
-	GoalSessionHandles &
-	GoalToolProfile &
-	GoalUiRefresh &
-	HostSlice<"on" | "appendEntry" | "sendMessage"> &
-	StateSlice<"assignFocusedGoalId" | "cacheStats" | "goalWorkToolCalledThisTurn" | "hasExplicitSessionFocus" | "invalidate"> &
-	FocusSlice<"appendEntry" | "load" | "setFocus"> &
-	ServiceSlice<"appendEvents" | "apply" | "beginTurn" | "endSession" | "endTurn" | "flushTurn" | "persist"> &
-	InterruptionSlice<"continueWithUser" | "finishTurn" | "ignoreAbort" | "isHeld" | "reset" | "settled"> &
-	LifecycleSlice<"persist" | "refreshDisplayFromDisk"> &
-	ProgressSlice<"begin" | "charge"> &
-	RuntimeSlice<
-		| "advanceTurn"
-		| "armPostCompactReminder"
-		| "clearContinuationState"
-		| "clearNetworkErrorBackoff"
-		| "currentTurnStoppedGoalId"
-		| "isStaleCheckpointBlocked"
-		| "scheduleNetworkErrorRetry"
-		| "setCheckpoint"
-	> &
-	SchedulerSlice<"begin" | "isDenied" | "message" | "noteTool" | "pauseForError" | "recordWork" | "rejectCheckpoint" | "restore" | "resume" | "schedule" | "settled" | "shutdown" | "turn"> &
-	ViewSlice<"clear" | "clearAuditResult" | "stopAuditAnimation"> &
-	WatchSlice<"touchActivity">;
+import type { GoalSessionHandles } from "./goal-core-types.ts";
+import type { GoalEventsCore } from "./goal-event-types.ts";
+export type { GoalEventsCore } from "./goal-event-types.ts";
 import { filterGoalSessionContext, isStaleExtensionContextError } from "./goal-session-safety.ts";
 import { registerGoalContext } from "./goal-context.ts";
 import type { GoalMutationOutcome } from "./goal-service.ts";
@@ -122,7 +65,12 @@ function archiveCompletedGoal(core: GoalEventsCore, ctx: ExtensionContext, compl
 			reconcile: false,
 			archive: true,
 			commitFocused: false,
-			mutate: () => completedGoal,
+			// The parent turn can finish after another writer records usage. Archive
+			// the locked record plus the local debit, never the earlier memory snapshot.
+			validateFresh: fresh => fresh.id === completedGoal.id && fresh.createdAt === completedGoal.createdAt && fresh.status === "complete"
+				? undefined : "The completed goal changed before archival.",
+			rebaseUsage: true,
+			mutate: current => current,
 			ledger: (written) => [{
 				type: "goal_completed",
 				goalId: completedGoal.id,
@@ -199,11 +147,30 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		const id = sessionIdFor(ctx);
 		return id ? `${JSON.stringify([id]).slice(0, -1)},` : undefined;
 	};
-	type SessionOwner = {ctx: ExtensionContext; manager: ExtensionContext["sessionManager"]; storage: GoalStorageContext};
-	let session: SessionOwner | undefined;
+	type SessionOwner = NonNullable<GoalSessionHandles["sessionOwner"]> & {manager: ExtensionContext["sessionManager"]; storage: GoalStorageContext};
+	// Undefined before the first session; null once the owner has retired.
+	let session: SessionOwner | null | undefined;
 	const contexts = new WeakMap<object, SessionOwner>();
 	/** A context already seen under an earlier session owner must not touch its successor. */
-	const isSupersededContext = (ctx: object): boolean => contexts.has(ctx) && contexts.get(ctx) !== session;
+	const isSupersededContext = (ctx: object): boolean => session === null || (contexts.has(ctx) && contexts.get(ctx) !== session);
+	const ownsAccountingEvent = (ctx: ExtensionContext): boolean => {
+		if (isSupersededContext(ctx)) return false;
+		try {
+			if (session && (ctx.sessionManager !== session.manager || ctx.cwd !== session.storage.cwd || goalStorageRoot(ctx) !== session.storage.goalStorageRoot)) return false;
+			if (session) contexts.set(ctx, session);
+			return true;
+		} catch (error) { if (isStaleExtensionContextError(error)) return false; throw error; }
+	};
+	pi.on("input", (_event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		const goal = core.state.goal;
+		if (goal?.status !== "active") return;
+		try { core.goalService.admitFocusedWork(ctx, goal); }
+		catch (error) {
+			try { ctx.ui.notify(String(error), "warning"); } catch {}
+			return {action: "handled" as const};
+		}
+	});
 	pi.on("before_provider_request", (event, ctx) => {
 		if (ctx && isSupersededContext(ctx)) return;
 		try {
@@ -215,11 +182,53 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		}
 		catch (error) { if (!isStaleExtensionContextError(error)) throw error; }
 	});
+	let turnOwner: ReturnType<typeof core.progress.begin>;
+	// Native retry/compaction can start a new attempt before the logical run settles.
+	let logicalRunOwner: typeof turnOwner, compactionOwner: typeof turnOwner;
+	let logicalOwnerSelected = false;
+	let compactionBoundary: string | null | undefined;
+	const compactionReceipts = new Set<string>();
+	function publishedCompaction(manager: ExtensionContext["sessionManager"]) {
+		if (!compactionOwner || compactionBoundary === undefined) return;
+		let entry = manager.getLeafEntry?.();
+		let latest: Extract<NonNullable<typeof entry>, {type: "compaction"}> | undefined;
+		while (entry && entry.id !== compactionBoundary) {
+			if (!latest && entry.type === "compaction") latest = entry;
+			entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined;
+		}
+		return (entry?.id ?? null) === compactionBoundary ? latest : undefined;
+	}
+	function retainCompaction(owner: typeof turnOwner, entry?: {id: string; usage?: unknown}) {
+		if (!owner?.storage || !entry?.id || compactionReceipts.has(entry.id)) return;
+		const tokens = assistantTurnTokens({role: "assistant", usage: entry.usage});
+		if (tokens) {
+			core.goalService.retainExternalUsage(owner.storage, owner.goal, tokens, 0);
+			compactionReceipts.add(entry.id);
+		}
+	}
+	let insideParentRun = false;
+	let parentDrain: {done: Promise<void>; finish: () => void; fail: (error: unknown) => void} | undefined;
+	let accountedAbortedTokens = 0;
+	let accountedTurnMessages = new WeakSet<object>();
+	// Pi delivers assistant usage before it appends the transcript. The terminal
+	// event may be replaced by an empty SDK error, or not delivered at all.
+	let report: {message: object; tokens: number; owner: NonNullable<typeof turnOwner>} | undefined;
+	function retainUnsettledReport(): void {
+		if (!report?.owner.storage) return;
+		const {message, tokens, owner} = report;
+		core.goalService.retainExternalUsage(report.owner.storage, owner.goal, tokens, 0);
+		accountedTurnMessages.add(message);
+		if (isAbortedAssistantMessage(message)) accountedAbortedTokens += tokens;
+		report = undefined;
+	}
 	let continuationAfterSettleFor: string | null = null;
 	let networkErrorRecoveryAfterSettleFor: string | null = null;
 	let errorPauseAfterSettle: { goalId: string; reason: string } | null = null;
 
-	registerGoalContext(pi, (input, ctx) => {
+	registerGoalContext(pi, async (input, ctx) => {
+		// Load before examining mutable session state; retain one synchronous
+		// transformation after the module becomes available.
+		const {goalContextParts} = await import("./goal-context-parts.ts");
 		const filtered = filterGoalSessionContext(input);
 		const messages = compactGoalCheckpointContext(filtered ?? input, core.state.goal) ?? filtered;
 		const base = messages ?? input;
@@ -246,6 +255,14 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			}
 			return result;
 		};
+		const active = core.state.goal;
+		if (insideParentRun && active?.status === "active" &&
+			(!logicalRunOwner || logicalRunOwner.goal.id !== active.id || logicalRunOwner.goal.createdAt !== active.createdAt)) {
+			// Tool-only continuations retain their original owner, including an
+			// unfocused run. Routing happens before this context transformation.
+			liveRetention.clear(sessionKey);
+			return done(messages);
+		}
 		const parts = goalContextParts(core, ctx);
 		if (parts) {
 			// Retain previously sent tails verbatim at their anchors so this
@@ -259,15 +276,49 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		return done(messages);
 	});
 
-	pi.on("agent_start", async (_event, ctx) => { core.scheduler.begin(ctx); });
-	pi.on("message_start", async (event, ctx) => { core.scheduler.message(ctx, event.message); });
+	pi.on("agent_start", async (_event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		retainUnsettledReport();
+		insideParentRun = true;
+		turnOwner = logicalRunOwner;
+		accountedAbortedTokens = 0;
+		accountedTurnMessages = new WeakSet();
+		core.scheduler.begin(ctx);
+	});
+	pi.on("message_start", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		core.scheduler.message(ctx, event.message);
+		if (insideParentRun && !core.scheduler.isDenied() && (event.message.role === "user" || event.message.role === "custom")) {
+			// Queued user and turn-triggering custom input can arrive in the same
+			// agent loop. Tool continuations and retries have no such message.
+			const active = core.state.goal;
+			if (active?.status === "active") {
+				try { core.goalService.admitFocusedWork(ctx, active); }
+				catch (error) {
+					core.runningGoalId = null;
+					turnOwner = logicalRunOwner = undefined;
+					try { ctx.ui.notify(String(error), "warning"); } catch {}
+					ctx.abort?.();
+					return;
+				}
+			}
+			core.runningGoalId = core.state.goal?.status === "active" ? core.state.goal.id : null;
+			turnOwner = logicalRunOwner = core.progress.begin(ctx);
+			logicalOwnerSelected = true;
+		}
+	});
 	pi.on("turn_start", async (_event, ctx) => {
-		if (core.scheduler.isDenied()) return;
+		if (!ownsAccountingEvent(ctx) || core.scheduler.isDenied()) return;
+		retainUnsettledReport();
 		core.scheduler.turn(ctx);
 		// Per-turn flag resets (#4 + C9 fix).
 		core.runtime.advanceTurn();
 		core.state.goalWorkToolCalledThisTurn = false;
-		core.progress.begin();
+		// Restart the interval each turn, but keep the provider run's original billing
+		// owner if a focus change has stopped its timer between requests.
+		const intervalOwner = insideParentRun && logicalOwnerSelected && !logicalRunOwner ? undefined : core.progress.begin(ctx);
+		if (insideParentRun && !logicalOwnerSelected) {logicalRunOwner = intervalOwner; logicalOwnerSelected = true;}
+		turnOwner = insideParentRun ? logicalRunOwner : intervalOwner;
 		core.goalService.beginTurn(ctx, core.state.focusedGoalId); // P1-3 transaction buffer
 		core.watch.touchActivity(); // F5
 		core.updateUI(ctx);
@@ -318,20 +369,25 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			// Issue #26: record a meaningful work attempt against armed Oracle
 			// advice. get_goal / echo-only reads are excluded upstream by
 			// isMeaningfulProgressToolCall.
-			const focusedId = core.state.focusedGoalId;
-			if (focusedId && hasPendingOracleAdviceForFocusedGoal(focusedId)) {
-				const armed = consumeOracleFollowupMarker(focusedId);
+			const focused = core.state.goal;
+			if (event.toolName !== "update_goal" && focused && turnOwner?.storage &&
+				focused.id === core.state.focusedGoalId && focused.id === turnOwner.goal.id &&
+				focused.createdAt === turnOwner.goal.createdAt && ownsAccountingEvent(ctx) &&
+				turnOwner.storage.goalStorageRoot === goalStorageRoot(ctx)) {
+				const armed = consumeOracleFollowupMarker(ctx, focused);
 				if (armed) {
-					try {
-						core.goalService.appendEvents(ctx, [{
-							type: "oracle_followup_attempted",
-							goalId: armed.goalId,
-							fingerprint: armed.fingerprint,
-							adviceId: armed.adviceId,
-							firstToolName: event.toolName,
-							at: nowIso(),
-						}]);
-					} catch { /* best-effort ledger append */ }
+					const followup: GoalLedgerEvent = {
+						type: "oracle_followup_attempted",
+						goalId: armed.goalId,
+						fingerprint: armed.fingerprint,
+						adviceId: armed.adviceId,
+						firstToolName: event.toolName,
+						at: nowIso(),
+					};
+					let accepted = false;
+					try { accepted = core.goalService.appendEvents(ctx, [followup], {immediate: true}); }
+					catch { /* Retry the exact event, including after an ambiguous append. */ }
+					if (!accepted) core.goalService.deferOutcomeWithUsage(turnOwner.storage, turnOwner.goal, followup);
 				}
 			}
 		}
@@ -339,17 +395,33 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	});
 
 	pi.on("tool_execution_end", async (_event, ctx) => {
-		if (core.scheduler.isDenied()) return;
+		if (!ownsAccountingEvent(ctx) || core.scheduler.isDenied()) return;
 		core.watch.touchActivity(); // F5
-		core.progress.charge(ctx);
+		if (!insideParentRun || logicalRunOwner) core.progress.charge(ctx);
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
-		if (core.scheduler.isDenied()) return;
+		if (!ownsAccountingEvent(ctx) || core.scheduler.isDenied()) return;
 		const message = event.message as AssistantMessageLike;
-		const tokens = assistantTurnTokens(message);
+		if (message && typeof message === "object" && accountedTurnMessages.has(message)) return;
+		const receipt = report;
+		const tokens = receipt?.tokens ?? assistantTurnTokens(message);
 		core.watch.touchActivity(); // F5
-		core.progress.charge(ctx, { completedTurnTokens: tokens });
+		let accepted = false;
+		const acknowledge = () => {
+			if (accepted) return;
+			accepted = true;
+			if (message && typeof message === "object") accountedTurnMessages.add(message);
+			if (receipt) {
+				accountedTurnMessages.add(receipt.message);
+				if (report === receipt) report = undefined;
+			}
+			if (isAbortedAssistantMessage(receipt?.message ?? message)) accountedAbortedTokens += tokens;
+		};
+		// A host warning may throw after storage accepted the debit. The agent_end
+		// fallback must retry only failures that happened before that point.
+		if (insideParentRun && logicalOwnerSelected && !logicalRunOwner && !turnOwner) acknowledge();
+		else core.progress.charge(ctx, {completedTurnTokens: tokens, turnOwner: receipt?.owner ?? turnOwner, onAccepted: acknowledge});
 		if (!isAbortedAssistantMessage(message) && !isErrorAssistantMessage(message)) {
 			const warning = core.state.cacheStats.record((message as { usage?: unknown } | undefined)?.usage, core.state.goal?.id);
 			if (warning) {
@@ -365,7 +437,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			// Pause only on a genuine user abort (signal fired). A provider- or
 			// transport-side abort without the signal routes into recovery via
 			// agent_end instead of stranding the goal.
-			if (ctx.signal?.aborted && !core.interruption.ignoreAbort() && !core.interruption.isHeld()) core.pauseActiveGoal(ctx);
+			if (!parentDrain && ctx.signal?.aborted && !core.interruption.ignoreAbort() && !core.interruption.isHeld()) core.pauseActiveGoal(ctx);
 			return;
 		}
 		// Provider failures are not completed work: do not turn one failed turn
@@ -391,9 +463,15 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	});
 
 	pi.on("message_end", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		const tokens = assistantTurnTokens(event.message);
+		if (tokens && turnOwner?.storage && !core.scheduler.isDenied() && !accountedTurnMessages.has(event.message)) {
+			if (report && report.message !== event.message) retainUnsettledReport();
+			report = {message: event.message, tokens, owner: turnOwner};
+		}
 		// Signal-aware: see turn_end — only user aborts pause; provider-side
 		// aborts are handled by agent_end's recovery path.
-		if (!core.scheduler.isDenied() && isAbortedAssistantMessage(event.message) && ctx.signal?.aborted && !core.interruption.ignoreAbort() && !core.interruption.isHeld()) core.pauseActiveGoal(ctx);
+		if (!core.scheduler.isDenied() && isAbortedAssistantMessage(event.message) && !parentDrain && ctx.signal?.aborted && !core.interruption.ignoreAbort() && !core.interruption.isHeld()) core.pauseActiveGoal(ctx);
 		const raw = asRecord(event.message);
 		if (raw?.role === "custom" && raw.customType === GOAL_EVENT_ENTRY && raw.display !== false) {
 			return { message: { ...event.message, display: false } as typeof event.message };
@@ -403,12 +481,20 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	/** Detach first; every local cleanup runs even when host or persistence throws. */
 	function teardown(ctx: ExtensionContext): void {
 		const outgoing = session;
-		session = undefined;
+		session = null;
+		outgoing?.lifetime.abort();
+		turnOwner = undefined;
+		insideParentRun = false;
 		core.sessionOwner = null;
 		let failure: unknown;
 		const run = (action: () => void) => {
 			try {action();} catch (error) {if (!isStaleExtensionContextError(error)) failure ??= error;}
 		};
+		if (outgoing && compactionOwner) run(() => retainCompaction(compactionOwner, publishedCompaction(outgoing.manager)));
+		logicalRunOwner = compactionOwner = undefined;
+		compactionBoundary = undefined;
+		compactionReceipts.clear();
+		run(retainUnsettledReport);
 		run(() => core.state.invalidate());
 		continuationAfterSettleFor = null;
 		networkErrorRecoveryAfterSettleFor = null;
@@ -417,6 +503,8 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		run(() => core.auditMessages.clear());
 		run(() => core.scheduler.shutdown());
 		if (outgoing) run(() => core.progress.charge(outgoing.ctx));
+		// endSession owns the final buffered write and debit drain. Never persist its retired draft afterward.
+		if (outgoing && core.state.goal && !core.goalService.isTurnBuffered()) run(() => {core.goalService.persist(outgoing.storage);});
 		run(() => core.goalService.endSession(outgoing?.storage));
 		run(() => core.clearContinuationState());
 		run(() => core.clearActiveAccounting());
@@ -431,12 +519,13 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		const stopRpc = core.rpcUnsubscribe;
 		core.rpcUnsubscribe = null;
 		run(() => stopRpc?.());
-		if (outgoing && core.state.goal) run(() => {core.goalService.persist(outgoing.storage);});
 		run(() => core.view.clear(outgoing?.ctx ?? ctx));
 		if (failure) throw failure;
 	}
 
 	async function startSession(event: {reason?: string}, ctx: ExtensionContext): Promise<void> {
+		// A replacement arriving during clean quit must not steal the outgoing run's final events.
+		if (parentDrain) await parentDrain.done;
 		teardown(ctx);
 		// Only a reload keeps the retained blocks: it is the same conversation, and the
 		// history check drops them if anything changed. Any other start begins clean.
@@ -450,7 +539,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		}
 		try {
 			configureLocale(loadGoalSettings(ctx.cwd).locale);
-			const owner: SessionOwner = {ctx, manager: ctx.sessionManager, storage: goalStorageContext(ctx)};
+			const owner: SessionOwner = {ctx, manager: ctx.sessionManager, storage: goalStorageContext(ctx), lifetime: new AbortController(), verifiers: new Set()};
 			session = owner;
 			core.sessionOwner = owner;
 			core.rpcUnsubscribe = registerGoalRpc(core as unknown as GoalCore); // the one core every module shares
@@ -496,20 +585,38 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 				}
 			}
 			if (session !== owner) return;
-			core.progress.begin();
+			core.progress.begin(ctx);
 			core.scheduler.restore(ctx);
 		} catch (error) {if (!isStaleExtensionContextError(error)) throw error;}
 	}
 	pi.on("session_start", startSession);
 
 	pi.on("session_before_compact", async (_event, ctx) => {
-		core.progress.charge(ctx);
+		if (!ownsAccountingEvent(ctx)) return;
+		let goal = core.state.goal;
+		const runOwnedCompaction = insideParentRun || (logicalOwnerSelected && (_event.reason === "threshold" || _event.reason === "overflow"));
+		if (!runOwnedCompaction && !logicalRunOwner && !core.scheduler.isDenied() && goal?.status === "active") {
+			try { goal = core.goalService.admitFocusedWork(ctx, goal); }
+			catch (error) {
+				try { ctx.ui.notify(String(error), "warning"); } catch {}
+				return {cancel: true};
+			}
+		}
+		compactionBoundary = _event.reason === "threshold" || _event.reason === "overflow" ? ctx.sessionManager.getLeafId?.() : undefined;
+		compactionOwner = runOwnedCompaction ? logicalRunOwner : logicalRunOwner ?? (!core.scheduler.isDenied() && goal?.status === "active" ? {goal: {...goal}, storage: goalStorageContext(ctx)} : undefined);
+		if (!runOwnedCompaction || logicalRunOwner) core.progress.charge(ctx);
 	});
 
-	pi.on("session_compact", async (_event, ctx) => {
+	pi.on("session_compact", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		if (event.reason === "threshold" || event.reason === "overflow") {
+			retainCompaction(compactionOwner ?? logicalRunOwner, publishedCompaction(ctx.sessionManager) ?? event.compactionEntry);
+		}
+		compactionBoundary = undefined;
+		compactionOwner = undefined;
 		core.goalService.flushTurn(ctx); // P1-3: persist any buffered transaction before reload
 		if (core.state.goal) core.lifecycle.persist(ctx);
-		core.progress.begin();
+		core.progress.begin(ctx);
 		// Arm a deterministic compaction summary for the next agent turn.
 		// This replaces the generic reminder with artifact-backed state.
 		if (shouldArmPostCompactReminder(core.state.goal)) {
@@ -519,6 +626,9 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	});
 
 	pi.on("session_compact_failed", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		compactionBoundary = undefined;
+		compactionOwner = undefined;
 		// `session_before_compact` already charged progress to the goal, so
 		// flush the buffered transaction and persist first. Otherwise the goal
 		// record and the ledger can disagree about a compaction that never
@@ -538,6 +648,9 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	pi.on("session_tree", (_event, ctx) => startSession({}, ctx));
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		logicalRunOwner = undefined;
+		logicalOwnerSelected = false;
 		core.runtime.advanceTurn();
 		core.installGoalToolProfile(!loadGoalSettings(ctx.cwd).disableTasks);
 		const incomingGoalId = event.messageType === "custom"
@@ -574,25 +687,43 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		}
 
 		core.reconcileFocusedGoalFromDisk(ctx);
+		const active = core.state.goal;
+		if (active?.status === "active" && !core.scheduler.isDenied()) {
+			try { core.goalService.admitFocusedWork(ctx, active); }
+			catch (error) {
+				core.runningGoalId = null;
+				try { ctx.ui.notify(String(error), "warning"); } catch {}
+				ctx.abort?.();
+				return;
+			}
+		}
 		core.runningGoalId = core.state.goal?.status === "active" ? core.state.goal.id : null;
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
 		const endedGoalId = core.runningGoalId;
+		const endedOwner = turnOwner;
+		turnOwner = undefined;
+		insideParentRun = false;
 		core.runningGoalId = null;
 		continuationAfterSettleFor = null;
 		networkErrorRecoveryAfterSettleFor = null;
 		errorPauseAfterSettle = null;
-		if (core.scheduler.isDenied()) return;
-
-		// Account for any tokens from aborted in-flight assistant messages so
-		// they are not silently lost (but charge them to the original goal).
-		const abortedTokens = event.messages
-			.filter(isAbortedAssistantMessage)
-			.reduce((sum, message) => sum + assistantTurnTokens(message), 0);
-		if (abortedTokens > 0 && endedGoalId && core.state.goal?.id === endedGoalId) {
-			core.progress.charge(ctx, { completedTurnTokens: abortedTokens });
-		}
+		try {
+			if (core.scheduler.isDenied()) return;
+			retainUnsettledReport();
+			// The host can report aborted usage at both endings. Charge only the remainder.
+			const abortedTokens = Math.max(0, event.messages
+				.filter(isAbortedAssistantMessage)
+				.reduce((sum, message) => sum + assistantTurnTokens(message), 0) - accountedAbortedTokens);
+			accountedAbortedTokens = 0;
+			if (abortedTokens > 0 && (endedOwner || endedGoalId)) {
+				core.progress.charge(ctx, { completedTurnTokens: abortedTokens, runningGoalId: endedGoalId ?? undefined, turnOwner: endedOwner });
+			}
+		} catch (error) { parentDrain?.fail(error); throw error; }
+		finally { parentDrain?.finish(); }
+		if (parentDrain) return;
 
 		// Keep any prior recovery attempt while Pi finishes its own automatic
 		// retries. A user-driven path resets it through the default argument.
@@ -640,6 +771,14 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		if (!ownsAccountingEvent(ctx)) return;
+		// Settlement is terminal even if transcript persistence suppressed both end events.
+		try { retainUnsettledReport(); }
+		catch (error) { parentDrain?.fail(error); throw error; }
+		turnOwner = logicalRunOwner = undefined;
+		logicalOwnerSelected = false;
+		insideParentRun = false;
+		if (parentDrain) { parentDrain.finish(); return; }
 		if (!core.auditMessages.flush(ctx, pi)) return;
 		const goalId = continuationAfterSettleFor;
 		continuationAfterSettleFor = null;
@@ -702,6 +841,31 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 				catch (ownerError) {if (!isStaleExtensionContextError(ownerError)) throw ownerError;}
 			}
 		}
-		teardown(ctx);
+		const outgoing = session;
+		outgoing?.lifetime.abort();
+		const waitForStorage = _event.reason === "quit" || _event.reason === "reload";
+		const auditDebits = core.goalService.joinAuditDebits(waitForStorage);
+		try {
+			if (parentDrain) await parentDrain.done;
+			else if (_event.reason === "quit" && outgoing && turnOwner && ownsAccountingEvent(ctx) && !ctx.isIdle()) {
+				// Pi disposes its runner immediately after shutdown returns. Abort now, while
+				// the original context can still deliver turn_end and agent_end for billing.
+				let finish!: () => void, fail!: (error: unknown) => void;
+				const done = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
+				parentDrain = {done, finish, fail};
+				try { core.state.invalidate(); ctx.abort(); await done; }
+				finally { finish(); parentDrain = undefined; }
+			}
+		} finally {
+			try {
+				if (session === outgoing) {
+					try { teardown(ctx); }
+					finally { if (waitForStorage) await core.goalService.drainPendingUsageOnShutdown(); }
+				}
+			} finally {
+				if (outgoing?.verifiers.size) await Promise.all(outgoing.verifiers);
+				await auditDebits;
+			}
+		}
 	});
 }

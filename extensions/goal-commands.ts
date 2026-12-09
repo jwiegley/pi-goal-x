@@ -1,105 +1,23 @@
-import { sharedLiveRetention } from "./goal-live-retention.ts";
-import { sharedRequestTrace } from "./goal-request-trace.ts";
+import { enterToolModal, pendingDialog } from "./goal-dialog-controls.ts";
 import { trustVerifyCommand } from "./goal-verify-command.ts";
 import { t } from "./i18n/index.ts";
 import { uiCommandHint, type GoalCommandId } from "./goal-controls.ts";
-import { goalStoragePath, goalStorageRoot } from "./storage/goal-root.ts";
-import { existsSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { extractVerificationContract, sisyphusObjectiveSufficient } from "./goal-contract.ts";
-import { detailedSummary, oneLineSummary } from "./goal-format.ts";
+import { noGoalSummary, oneLineSummary } from "./goal-format.ts";
 import {
-	buildGoalListText,
 	unfocusedOpenGoalsNotice,
 	goalSelectorLabel,
 	otherOpenGoalCount,
 } from "./goal-pool.ts";
 import { clearGoalCommandMessage } from "./goal-policy.ts";
-import { goalLedgerPath, invalidateGoalLedgerCache, readGoalLedger, readGoalLedgerForGoal } from "./goal-ledger.ts";
+import { goalLedgerPath, invalidateGoalLedgerCache, readGoalLedger, readGoalLedgerForGoal } from "./goal-ledger-core.ts";
 import { invalidateGoalSettingsCache } from "./settings/files.ts";
-import { loadGoalSettings, effectiveSettingsReport } from "./settings/resolve.ts";
+import { loadGoalSettings } from "./settings/resolve.ts";
 import { invalidateGoalPoolCache, readActiveGoalPool, refreshActiveGoalPool } from "./storage/goal-files.ts";
-import { nowIso, type GoalMode, type GoalRecord } from "./goal-record.ts";
+import { cloneGoal, nowIso, type GoalMode, type GoalRecord } from "./goal-record.ts";
 import { activeDraft, clearGoalDrafting, hasActiveDraft, startGoalDrafting } from "./goal-drafting.ts";
-import { formatCheckpointHealthReport, readSessionCheckpointHealth } from "./goal-session-health.ts";
-import type {
-	GoalCommandInvoker,
-	GoalContinuationControl,
-	GoalControlWarnings,
-	GoalModalAccess,
-	GoalOperationGuard,
-	GoalPoolAccess,
-	GoalRecordWriter,
-	GoalRunControl,
-	GoalTurnStopMarker,
-	FocusSlice,
-	InterruptionSlice,
-	LifecycleSlice,
-	RuntimeSlice,
-	SchedulerSlice,
-	StateSlice,
-	ViewSlice,
-} from "./goal-core-types.ts";
-import type { SettingsMenuCore } from "./goal-settings-menu.ts";
-import type { GoalDraftingCore } from "./goal-drafting.ts";
-
-/** What the slash commands read and change. */
-type GoalCommandsCore = SettingsMenuCore &
-	GoalDraftingCore &
-	GoalCommandInvoker &
-	GoalControlWarnings &
-	GoalContinuationControl &
-	GoalRunControl &
-	GoalPoolAccess &
-	GoalOperationGuard &
-	GoalModalAccess &
-	GoalRecordWriter &
-	GoalTurnStopMarker &
-	StateSlice<"activeAudit" | "cacheStats" | "openGoals"> &
-	FocusSlice<"setFocus" | "setGoal"> &
-	LifecycleSlice<"archive" | "create" | "syncPromptFromDisk"> &
-	InterruptionSlice<"reset"> &
-	RuntimeSlice<"clearPostCompactReminder" | "getCheckpointGoalId" | "setCheckpoint"> &
-	SchedulerSlice<"resume" | "refreshSettings"> &
-	ViewSlice<"goalForDisplay">;
-
-export interface GoalRefreshState {
-	poolIds: Iterable<string>;
-	/** Revision of each pool goal, to notice an edit that keeps the same ids. */
-	revisions?: ReadonlyMap<string, number>;
-	ledgerEvents: number;
-	ledgerMalformed: number;
-	/** Stable fingerprint of the effective settings (JSON of the parsed file). */
-	settings: string;
-}
-
-/**
- * Pure diff of a goal-refresh cycle (before invalidation vs after re-read).
- * Unit-testable without the command harness; the command renders the changes.
- */
-export function diffGoalRefreshState(before: GoalRefreshState, after: GoalRefreshState): string[] {
-	const changes: string[] = [];
-	const beforeIds = new Set(before.poolIds);
-	const afterIds = new Set(after.poolIds);
-	const added = [...afterIds].filter((id) => !beforeIds.has(id)).sort();
-	const removed = [...beforeIds].filter((id) => !afterIds.has(id)).sort();
-	if (added.length > 0) changes.push(t("pool: {count} goal(s) added — {ids}", { count: added.length, ids: added.join(", ") }));
-	if (removed.length > 0) changes.push(t("pool: {count} goal(s) removed — {ids}", { count: removed.length, ids: removed.join(", ") }));
-	for (const [id, revision] of after.revisions ?? []) {
-		const old = before.revisions?.get(id);
-		if (old !== undefined && old !== revision) changes.push(t("pool: {id} changed on disk (revision {before} -> {after})", { id, before: old, after: revision }));
-	}
-	if (after.ledgerEvents !== before.ledgerEvents) {
-		changes.push(t("ledger: {before} -> {after} events", { before: before.ledgerEvents, after: after.ledgerEvents }));
-	}
-	if (after.ledgerMalformed !== before.ledgerMalformed) {
-		changes.push(t("ledger: malformed entries {before} -> {after}", { before: before.ledgerMalformed, after: after.ledgerMalformed }));
-	}
-	if (before.settings !== after.settings) {
-		changes.push(t("settings: effective settings changed (external edit)"));
-	}
-	return changes;
-}
+import type { GoalCommandsCore } from "./goal-command-types.ts";
 
 function poolRevisions(pool: ReadonlyMap<string, GoalRecord>): Map<string, number> {
 	return new Map([...pool].map(([id, goal]) => [id, goal.revision ?? 0]));
@@ -109,42 +27,44 @@ function sessionFileOf(ctx: ExtensionContext): string | undefined {
 	return (ctx.sessionManager as { getSessionFile?: () => string | undefined } | undefined)?.getSessionFile?.();
 }
 
-/**
- * The command handlers: the function returned runs one by id. The Pi command
- * entries that call it are registered at startup by `registerCommandRoots`.
- */
-export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["invokeGoalCommand"] & {} {
-	type Definition = { handler: (args: string, ctx: ExtensionContext) => Promise<void> };
-	const actions = new Map<GoalCommandId, Definition>();
-	const define = (id: GoalCommandId, definition: Definition): void => { actions.set(id, definition); };
+/** Builds the command handlers invoked by the light shell. */
+export function goalCommandInvoker(core: GoalCommandsCore): NonNullable<GoalCommandsCore["invokeGoalCommand"]> {
+	type Handler = (args: string, ctx: ExtensionContext) => Promise<void | boolean>;
+	const actions = new Map<GoalCommandId, Handler>();
+	const define = (id: GoalCommandId, handler: Handler): void => { actions.set(id, handler); };
 
-	/** Ask the user to pick one of `open`; `onPicked` runs while the modal is still open. False when they decline. */
-	async function pickOpenGoal(ctx: ExtensionContext, title: string, open: GoalRecord[], onPicked: (goalId: string) => void): Promise<boolean> {
-		const labels = open.map((item) => goalSelectorLabel(item, core.state.focusedGoalId));
-		const byLabel = new Map(labels.map((label, index) => [label, open[index]?.id]));
-		core.state.enterModal();
-		try {
-			const selected = await ctx.ui.select(title, labels);
-			const selectedId = selected ? byLabel.get(selected) : undefined;
-			if (!selectedId) {
-				ctx.ui.notify(t("Goal focus unchanged."), "info");
-				return false;
-			}
-			onPicked(selectedId);
-			return true;
-		} finally {
-			core.state.exitModal();
-		}
-	}
-
-	/** Moves focus. A tweak draft is about one goal, so it ends when another goal is focused (it would hold that goal's continuation back). */
 	function setFocus(goalId: string | null, ctx: ExtensionContext, reason: Parameters<typeof core.focus.setFocus>[2], opts?: { recordLedger?: boolean }): void {
 		core.focus.setFocus(goalId, ctx, reason, opts);
 		const draft = activeDraft(core);
 		if (goalId && draft?.mode === "tweak" && draft.targetGoalId !== goalId) clearGoalDrafting(core, ctx);
 	}
 
-	async function chooseOpenGoal(ctx: ExtensionContext, title: string): Promise<GoalRecord | null> {
+	async function showGoalList(ctx: ExtensionContext): Promise<void> {
+		const pool = new Map(core.state.goalsById), focused = core.state.focusedGoalId;
+		const {buildGoalListText} = await import("./goal-detail.ts");
+		ctx.ui.notify(buildGoalListText(pool, focused), "info");
+	}
+	/** Ask the user to pick one of `open`; `onPicked` runs while the modal is still open. False when they decline. */
+	async function pickOpenGoal(ctx: ExtensionContext, title: string, open: GoalRecord[], onPicked?: (goalId: string) => void): Promise<GoalRecord | null> {
+		const labels = open.map((item) => goalSelectorLabel(item, core.state.focusedGoalId));
+		const byLabel = new Map(labels.map((label, index) => [label, open[index]]));
+		const modal = enterToolModal(core);
+		try {
+			const selected = await pendingDialog(modal.signal, undefined, () => ctx.ui.select(title, labels, {signal: modal.signal}));
+			if (modal.signal.aborted) return null;
+			const picked = selected ? byLabel.get(selected) : undefined;
+			if (!picked || core.state.goalsById.get(picked.id)?.createdAt !== picked.createdAt) {
+				ctx.ui.notify(t("Goal focus unchanged."), "info");
+				return null;
+			}
+			onPicked?.(picked.id);
+			return picked;
+		} finally {
+			modal.release();
+		}
+	}
+
+	async function chooseOpenGoal(ctx: ExtensionContext, title: string, select = true): Promise<GoalRecord | null> {
 		core.reconcileFocusedGoalFromDisk(ctx);
 		if (core.state.goal && core.state.goal.status !== "complete") return core.state.goal;
 		const open = core.state.openGoals();
@@ -152,15 +72,14 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 		if (open.length === 1) {
 			const only = open[0];
 			if (!only) return null;
-			setFocus(only.id, ctx, "selected");
-			return core.state.goal;
+			if (select) setFocus(only.id, ctx, "selected");
+			return only;
 		}
 		if (!ctx.hasUI) {
 			ctx.ui.notify(unfocusedOpenGoalsNotice(open.length), "warning");
 			return null;
 		}
-		const picked = await pickOpenGoal(ctx, title, open, (goalId) => setFocus(goalId, ctx, "selected"));
-		return picked ? core.state.goal : null;
+		return pickOpenGoal(ctx, title, open, select ? goalId => setFocus(goalId, ctx, "selected") : undefined);
 	}
 
 	/**
@@ -189,7 +108,7 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 			return;
 		}
 		if (!ctx.hasUI) {
-			ctx.ui.notify(buildGoalListText(core.state.goalsById, core.state.focusedGoalId), "info");
+			await showGoalList(ctx);
 			return;
 		}
 		const picked = await pickOpenGoal(ctx, t("Focus open goal"), open, (goalId) => {
@@ -221,7 +140,7 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 		}
 		if (!current) {
 			const openCount = otherOpenGoalCount(core.state.goalsById, null);
-			ctx.ui.notify(openCount > 0 ? unfocusedOpenGoalsNotice(openCount) : detailedSummary(null, core.loadedCommands), "info");
+			ctx.ui.notify(openCount > 0 ? unfocusedOpenGoalsNotice(openCount) : noGoalSummary(core.loadedCommands), "info");
 			return;
 		}
 		ctx.ui.notify(t("Goal unfocused for this session. It remains open in .pi/goals: {id}", { id: current.id }), "info");
@@ -248,58 +167,23 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 	}
 
 	async function runGoalRecovery(rawArgs: string, ctx: ExtensionContext): Promise<void> {
-		const { formatRecoveryReport, runRecoveryReport, runRecoveryRepair } = await import("./goal-recovery.ts");
+		const { showRecoveryReport, runRecoveryReport, confirmRecoveryRepair } = await import("./goal-recovery.ts");
 		const report = runRecoveryReport(ctx);
-		if (/^repair$/i.test(rawArgs)) {
-			const result = await runRecoveryRepair(ctx, report, async () => {
-				const gates = report.abandonedGates.length > 0 ? ` ${report.abandonedGates.length} abandoned lock gate(s) stay for removal by hand.` : "";
-				const confirmed = await ctx.ui.confirm(t("Archive {completed} stranded completed goal(s), backfill {pending} pending ledger record(s), remove {locks} stale lock(s), and refresh the pool snapshot?{gates}", { completed: report.completedActiveGoals.length, pending: report.pendingRecoveryLedger.length, locks: report.staleLocks.length, gates }), t("Files are backed up to .pi/goals/.recovery-backup first."));
-				return confirmed === true;
-			});
-			if (result.confirmed) {
-				const lines = [
-					result.applied.length + result.failures.length > 0
-						? `goal-recovery repair: ${result.applied.length} operation(s) applied, ${result.failures.length} failed.`
-						: "goal-recovery repair: nothing to repair.",
-					...result.applied.map((applied) => `  - applied: ${applied}`),
-					...result.failures.map((failure) => `  - failed: ${failure.operation}/${failure.stage} ${failure.target} — ${failure.message}`),
-					...(result.backupDir ? [`Backup: ${result.backupDir}`] : []),
-				];
-				ctx.ui.notify(lines.join("\n"), result.failures.length > 0 ? "warning" : "info");
-			} else {
-				ctx.ui.notify(t("goal-recovery repair: cancelled — nothing changed."), "info");
-			}
-			return;
-		}
-		// Issue #30: surface persisted-checkpoint health for this session file
-		// (read-only). Legacy full checkpoints are repairable offline with the
-		// shipped pi-goal-x-recover CLI; this command never writes.
-		const sessionFile = sessionFileOf(ctx);
-		const checkpointHealth = sessionFile ? readSessionCheckpointHealth(sessionFile) : null;
-		const checkpointSection = checkpointHealth && checkpointHealth.total > 0
-			? `\n\n${formatCheckpointHealthReport(checkpointHealth, sessionFile)}`
-			: "";
-		ctx.ui.notify(
-			formatRecoveryReport(report, core.loadedCommands) + checkpointSection,
-			report.healthy && (checkpointHealth?.legacyFull ?? 0) === 0 ? "info" : "warning",
-		);
+		if (/^repair$/i.test(rawArgs)) return confirmRecoveryRepair(ctx, report);
+		return showRecoveryReport(ctx, report, core.loadedCommands, sessionFileOf(ctx));
 	}
 
 	let ledgerRefreshBaseline: { path: string; validEvents: number; malformed: number } | null = null;
 
 	async function runGoalRefresh(ctx: ExtensionContext): Promise<void> {
-		// Pre-state pool and settings snapshots are cache-served (0 fs ops); the
-		// re-reads after invalidation go cold. This is the explicit user-owned
-		// path for picking up external edits — no watchers, no per-turn polling.
-		// Ledger reads keep no cache, so ledger changes are reported against the
-		// counts this command saw last (or now, on the first refresh).
-		const beforePool = readActiveGoalPool(ctx);
+		// Snapshot cache-served state before invalidation; ledger reads are compared with the last refresh.
 		const ledgerPath = goalLedgerPath(ctx);
-		const beforeLedger = ledgerRefreshBaseline?.path === ledgerPath ? ledgerRefreshBaseline : readGoalLedger(ctx, { maxEvents: 1 });
-		// Settings: the before fingerprint is cache-served; the after one is a
-		// cold re-read after invalidation — so an external settings edit shows
-		// up as a fingerprint difference.
-		const beforeSettings = settingsFingerprint(ctx);
+		const counts = () => readGoalLedger(ctx, {maxEvents: 1});
+		const snapshot = (pool: ReadonlyMap<string, GoalRecord>, ledger: {validEvents: number; malformed: number}) => ({
+			poolIds: [...pool.keys()], revisions: poolRevisions(pool),
+			ledgerEvents: ledger.validEvents, ledgerMalformed: ledger.malformed, settings: JSON.stringify(loadGoalSettings(ctx.cwd)),
+		});
+		const before = snapshot(readActiveGoalPool(ctx), ledgerRefreshBaseline?.path === ledgerPath ? ledgerRefreshBaseline : counts());
 
 		invalidateGoalPoolCache();
 		invalidateGoalLedgerCache();
@@ -308,37 +192,15 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 		const afterPool = refreshActiveGoalPool(ctx);
 		// Pick up the new revision of the focused goal now, so a buffered in-turn goal is kept.
 		core.reconcileFocusedGoalFromDisk(ctx);
-		const afterLedger = readGoalLedger(ctx, { maxEvents: 1 });
-		ledgerRefreshBaseline = { path: ledgerPath, validEvents: afterLedger.validEvents, malformed: afterLedger.malformed };
-		const afterSettings = settingsFingerprint(ctx);
-
-		// Bounded reads return a window; compare the exact counts.
-		const changes = diffGoalRefreshState({
-			poolIds: beforePool.keys(),
-			revisions: poolRevisions(beforePool),
-			ledgerEvents: beforeLedger.validEvents,
-			ledgerMalformed: beforeLedger.malformed,
-			settings: beforeSettings,
-		}, {
-			poolIds: afterPool.keys(),
-			revisions: poolRevisions(afterPool),
-			ledgerEvents: afterLedger.validEvents,
-			ledgerMalformed: afterLedger.malformed,
-			settings: afterSettings,
-		});
-
-		const text = changes.length > 0
-			? t("goal-refresh: re-read caches from disk — {count} change(s):\n{changes}", { count: changes.length, changes: changes.map((c) => `  - ${c}`).join("\n") })
-			: t("goal-refresh: no changes detected — caches were already current.");
-		ctx.ui.notify(text, "info");
+		const ledger = counts();
+		ledgerRefreshBaseline = {path: ledgerPath, validEvents: ledger.validEvents, malformed: ledger.malformed};
+		const after = snapshot(afterPool, ledger);
+		const {goalRefreshText} = await import("./goal-status.ts");
+		ctx.ui.notify(goalRefreshText(before, after), "info");
 		core.scheduler.refreshSettings(ctx);
 		core.updateUI(ctx);
 	}
 
-	/** Stable fingerprint of the effective settings (cache-served before invalidation). */
-	function settingsFingerprint(ctx: ExtensionContext): string {
-		return JSON.stringify(loadGoalSettings(ctx.cwd));
-	}
 
 	async function showGoalStatus(rawArgs: string, ctx: ExtensionContext): Promise<void> {
 		core.reconcileFocusedGoalFromDisk(ctx);
@@ -348,76 +210,82 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 		const verbose = /^\s*verbose\b/i.test(rawArgs);
 		const health = /^\s*health\b/i.test(rawArgs);
 		const ledger = view ? readGoalLedgerForGoal(ctx, view.id) : readGoalLedger(ctx, { maxEvents: 1 });
-		const { buildGoalStatusText } = await import("./goal-status.ts");
-		const text = buildGoalStatusText({
-			commands: core.loadedCommands,
-			keybindings: loadGoalSettings(ctx.cwd).keybindings,
-			maxAutonomousRuns: loadGoalSettings(ctx.cwd).maxAutonomousRuns,
-			idleContinuationBackoff: loadGoalSettings(ctx.cwd).idleContinuationBackoff,
-			goal: view,
-			focused: view !== null && core.state.focusedGoalId === view.id,
-			otherOpenGoals: otherCount,
-			ledgerEvents: ledger.events,
-			ledgerMalformed: ledger.malformed,
-			verbose,
-			health,
-			activeFilePresent: health && view?.activePath
-				? existsSync(goalStoragePath(ctx, view.activePath))
-				: undefined,
-			// Issue #30: checkpoint growth report (health view only, read-only).
-			checkpointHealth: health
-				? readSessionCheckpointHealth(sessionFileOf(ctx) ?? "")
-				: null,
-			checkpointSessionFile: sessionFileOf(ctx),
-			// Settings and their provenance are shown only in verbose mode.
-			cacheLine: verbose ? [core.state.cacheStats.line(), sharedLiveRetention().restartNote(), sharedRequestTrace().note()].filter(Boolean).join("\n") || undefined : undefined,
-			settingsReport: verbose ? [...effectiveSettingsReport(ctx.cwd), t("effective goal pool: {path}", { path: goalStorageRoot(ctx) })] : [],
-		});
+		const {commandStatusText} = await import("./goal-status.ts");
+		const text = commandStatusText(ctx, {
+			commands: core.loadedCommands, goal: view, focused: view !== null && core.state.focusedGoalId === view.id,
+			otherOpenGoals: otherCount, ledgerEvents: ledger.events, ledgerMalformed: ledger.malformed, verbose, health,
+		}, sessionFileOf(ctx), () => core.state.cacheStats.line());
 		ctx.ui.notify(text, "info");
 		core.updateUI(ctx);
 	}
 
-	async function handleGoalPause(ctx: ExtensionContext): Promise<void> {
-		core.reconcileFocusedGoalFromDisk(ctx);
-		const pick = await pickWhenUnfocused(ctx, t("Pause which open goal?"));
-		if (pick === "cancelled") return;
-		if (pick === "none") {
+	async function handleGoalPause(ctx: ExtensionContext): Promise<boolean> {
+		const focused = core.state.goal;
+		if (!core.reconcileFocusedGoalFromDisk(ctx)) return false;
+		if (!focused && !core.state.goal && !core.state.openGoals().length) {
 			ctx.ui.notify(t("No goal is set."), "warning");
-			return;
+			return false;
 		}
-		const currentGoal = core.state.goal;
-		if (!currentGoal) return;
-		if (currentGoal.status === "complete") {
+		const revision = core.state.focusRevision;
+		const target = focused ?? await chooseOpenGoal(ctx, t("Pause which open goal?"), false);
+		if (!target || core.state.focusRevision !== revision) return false;
+		const current = core.state.goal;
+		if (focused && (!current || current.id !== target.id || current.createdAt !== target.createdAt || current.status !== target.status)) return false;
+		if (target.status === "complete") {
 			ctx.ui.notify(t("Goal is complete."), "warning");
-			return;
+			return false;
 		}
-		if (currentGoal.status === "paused") {
+		if (!focused || target.status === "paused") {
+			const saved = core.goalService.writeSelected(ctx, target);
+			if (!saved) {
+				ctx.ui.notify(t("Could not pause the goal; refresh and retry."), "warning");
+				return false;
+			}
+			if (!focused) {
+				core.state.goalsById.set(saved.id, saved);
+				setFocus(saved.id, ctx, "selected");
+			}
+		} else if (!core.pauseActiveGoal(ctx)) return false;
+		if (target.status === "paused") {
 			ctx.ui.notify(t("Goal is already paused. Use {command} to continue.", { command: uiCommandHint("goal-resume", core.loadedCommands) }), "info");
 			if (!ctx.isIdle()) ctx.abort?.();
-			return;
+			return true;
 		}
+		if (!focused) ctx.ui.notify(t("Goal paused."), "info");
 		core.interruption.reset();
 		ctx.ui.setStatus("goal-interrupt", undefined);
-		core.pauseActiveGoal(ctx);
 		ctx.abort?.();
+		return true;
 	}
 
 	async function handleGoalResume(ctx: ExtensionContext, rawArgs = ""): Promise<void> {
 		// Send any text first, so no early return below can drop it.
 		const text = rawArgs.trim();
 		if (text) core.pi.sendUserMessage(text, { deliverAs: ctx.isIdle() ? "followUp" : "steer" });
-		core.reconcileFocusedGoalFromDisk(ctx);
-		if (await pickWhenUnfocused(ctx, t("Resume or focus open goal")) === "cancelled") return;
-		if (!core.state.goal) { ctx.ui.notify(t("No goal is focused."), "warning"); return; }
-		// A left-over draft (rehydrated on session start) would hold the continuation back.
+		const focused = core.state.goal;
+		if (!core.reconcileFocusedGoalFromDisk(ctx)) return;
+		const revision = core.state.focusRevision;
+		const target = focused ?? await chooseOpenGoal(ctx, t("Resume or focus open goal"), false);
+		if (!target) {
+			if (!core.state.openGoals().length) ctx.ui.notify(t("No goal is focused."), "warning");
+			return;
+		}
+		if (revision !== core.state.focusRevision || (focused && core.state.goal?.createdAt !== focused.createdAt)) return;
 		clearGoalDrafting(core, ctx);
-		if (!core.scheduler.resume(ctx)) return;
+		if (!core.scheduler.resume(ctx, focused ? undefined : change => {
+			const saved = core.goalService.writeSelected(ctx, target, change);
+			if (saved) {
+				core.state.goalsById.set(saved.id, saved);
+				setFocus(saved.id, ctx, "selected");
+			}
+			return saved;
+		})) return;
 		ctx.ui.notify(t("Goal resumed; autonomous allowance renewed."), "info");
 		// Append ledger event for resumption
 		try {
 			core.goalService.appendEvents(ctx, [{
 				type: "goal_resumed",
-				goalId: core.state.goal.id,
+				goalId: target.id,
 				reason: "user",
 				at: nowIso(),
 			}]);
@@ -434,7 +302,7 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 			return;
 		}
 		// Snapshot the selected goal id and focus revision before asking.
-		const target = core.state.goal;
+		const target = cloneGoal(core.state.goal);
 		const focusToken = core.state.focusToken(target.id);
 		// Headless behavior is explicit: guidance without mutation. Clearing
 		// requires an interactive confirmation (follow-up Stage 2).
@@ -462,7 +330,7 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 			ctx.ui.notify(t("Goal changed while confirming; nothing was cleared."), "warning");
 			return;
 		}
-		if (!core.lifecycle.archive(ctx, "user")) {
+		if (!core.lifecycle.archive(ctx, "user", target)) {
 			ctx.ui.notify("The goal could not be archived, so it stays open and focused. Refresh and try again.", "warning");
 			return;
 		}
@@ -498,18 +366,12 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 	}
 
 	// /goal and /sisyphus are the guided default. -direct commands are the explicit bypass.
-	define("goal", {
-		handler: async (rawArgs, ctx) => {
-			await startGoalDrafting(core, ctx, "goal", rawArgs);
-		},
-	});
-	define("sisyphus", {
-		handler: async (rawArgs, ctx) => {
-			await startGoalDrafting(core, ctx, "sisyphus", rawArgs);
-		},
-	});
-	define("goal-cancel", {
-		handler: async (_rawArgs, ctx) => {
+	define("goal",
+		(rawArgs, ctx) => startGoalDrafting(core, ctx, "goal", rawArgs));
+	define("sisyphus",
+		(rawArgs, ctx) => startGoalDrafting(core, ctx, "sisyphus", rawArgs));
+	define("goal-cancel",
+		async (_rawArgs, ctx) => {
 			if (!hasActiveDraft(core)) {
 				ctx.ui.notify(t("No active draft to cancel."), "info");
 				return;
@@ -517,78 +379,47 @@ export function goalCommandInvoker(core: GoalCommandsCore): GoalCommandInvoker["
 			clearGoalDrafting(core, ctx);
 			core.clearContinuationState();
 			ctx.ui.notify(t("Draft cancelled; no goal was created. The execution profile is restored."), "info");
-		},
-	});
-	define("goal-direct", {
-		handler: async (rawArgs, ctx) => { handleDirectGoalSet(rawArgs, ctx, "goal"); },
-	});
-	define("sisyphus-direct", {
-		handler: async (rawArgs, ctx) => { handleDirectGoalSet(rawArgs, ctx, "sisyphus"); },
-	});
-	define("goal-list", {
-		handler: async (_rawArgs, ctx) => {
+		});
+	define("goal-direct",
+		async (rawArgs, ctx) => { handleDirectGoalSet(rawArgs, ctx, "goal"); });
+	define("sisyphus-direct",
+		async (rawArgs, ctx) => { handleDirectGoalSet(rawArgs, ctx, "sisyphus"); });
+	define("goal-list",
+		async (_rawArgs, ctx) => {
 			core.reconcileFocusedGoalFromDisk(ctx);
-			ctx.ui.notify(buildGoalListText(core.state.goalsById, core.state.focusedGoalId), "info");
+			await showGoalList(ctx);
 			core.updateUI(ctx);
-		},
-	});
-	define("goal-status", {
-		handler: async (rawArgs, ctx) => {
-			await showGoalStatus(rawArgs ?? "", ctx);
-		},
-	});
-	define("goal-refresh", {
-		handler: async (_rawArgs, ctx) => {
-			await runGoalRefresh(ctx);
-		},
-	});
-	define("goal-recovery", {
-		handler: async (rawArgs, ctx) => {
-			await runGoalRecovery((rawArgs ?? "").trim(), ctx);
-		},
-	});
-	define("goal-focus", {
-		handler: async (_rawArgs, ctx) => {
-			await focusGoalCommand(ctx);
-		},
-	});
-	define("goal-unfocus", {
-		handler: async (_rawArgs, ctx) => {
+		});
+	define("goal-status",
+		showGoalStatus);
+	define("goal-refresh",
+		(_rawArgs, ctx) => runGoalRefresh(ctx));
+	define("goal-recovery",
+		(rawArgs, ctx) => runGoalRecovery((rawArgs ?? "").trim(), ctx));
+	define("goal-focus",
+		(_rawArgs, ctx) => focusGoalCommand(ctx));
+	define("goal-unfocus",
+		async (_rawArgs, ctx) => {
 			unfocusGoalCommand(ctx);
-		},
-	});
-	define("goal-settings", {
-		handler: async (rawArgs, ctx) => {
+		});
+	define("goal-settings",
+		async (rawArgs, ctx) => {
 			if (rawArgs.trim() === "controls") await (await import("./widgets/goal-controls-dialog.ts")).showGoalControls(core, ctx);
 			else await (await import("./goal-settings-menu.ts")).handleSettingsMenu(core, ctx);
-		},
-	});
-	define("goal-tweak", {
-		handler: async (rawArgs, ctx) => {
-			await runGoalTweak(rawArgs, ctx);
-		},
-	});
-	define("goal-clear", {
-		handler: async (_rawArgs, ctx) => {
-			await handleGoalClear(ctx);
-		},
-	});
-	define("goal-pause", {
-		handler: async (_rawArgs, ctx) => {
-			await handleGoalPause(ctx);
-		},
-	});
-	define("goal-resume", {
-		handler: async (rawArgs, ctx) => {
-			await handleGoalResume(ctx, rawArgs);
-		},
-	});
+		});
+	define("goal-tweak",
+		runGoalTweak);
+	define("goal-clear",
+		(_rawArgs, ctx) => handleGoalClear(ctx));
+	define("goal-pause",
+		(_rawArgs, ctx) => handleGoalPause(ctx));
+	define("goal-resume",
+		(rawArgs, ctx) => handleGoalResume(ctx, rawArgs));
 	return async (id, args, ctx) => {
 		const action = actions.get(id);
 		if (!action) return;
-		core.state.enterModal();
-		try { await action.handler(args, ctx); }
-		finally { core.state.exitModal(); }
+		const modal = enterToolModal(core);
+		try { return await action(args, ctx); }
+		finally { modal.release(); }
 	};
-
 }

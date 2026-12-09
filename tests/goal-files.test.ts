@@ -77,6 +77,22 @@ test("goal file paths stay under active and archive roots even with unsafe metad
 	}
 });
 
+test("oversized reserialization cannot remove the readable active goal", () => {
+	const ctx = tempCtx();
+	try {
+		const goal = writeActiveGoalFile(ctx, createGoal({objective: "original", autoContinue: false, sisyphus: false}));
+		const file = path.join(ctx.cwd, goal.activePath!);
+		const original = readFileSync(file, "utf8");
+		const edited = original.replace("# Goal Prompt\n\noriginal", "# Goal Prompt\n\n" + "x".repeat(9 * 1024 * 1024));
+		assert.notEqual(edited, original);
+		writeFileSync(file, edited);
+		const parsed = parseGoalFile(file);
+		assert.ok(parsed);
+		assert.throws(() => archiveGoalFile(ctx, parsed), /size limit/);
+		assert.equal(readFileSync(file, "utf8"), edited);
+	} finally { cleanup(ctx); }
+});
+
 test("the active goal pool scans deterministic safe active goal files only", () => {
 	const ctx = tempCtx();
 	try {
@@ -220,7 +236,7 @@ test("parseGoalFile parses goal without taskList unchanged", () => {
 	}
 });
 
-test("refreshActiveGoalPool sees an in-place edit that a plain cold read misses (#178)", () => {
+test("cold reads and refresh both see an in-place edit (#178)", () => {
 	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-cwd-"));
 	const shared = mkdtempSync(path.join(cwd, "pi-goal-shared-"));
 	const ctx = { cwd, goalStorageRoot: shared };
@@ -233,7 +249,7 @@ test("refreshActiveGoalPool sees an in-place edit that a plain cold read misses 
 
 		writeFileSync(file, serializeGoalFile({ ...written, revision: (written.revision ?? 0) + 3 }), "utf8");
 		invalidateGoalPoolCache();
-		assert.equal(readActiveGoalPool(ctx).get(written.id)?.revision, written.revision, "plain cold read serves the stale snapshot");
+		assert.equal(readActiveGoalPool(ctx).get(written.id)?.revision, (written.revision ?? 0) + 3, "cold read rejects the stale snapshot");
 
 		assert.equal(refreshActiveGoalPool(ctx).get(written.id)?.revision, (written.revision ?? 0) + 3);
 		invalidateGoalPoolCache();

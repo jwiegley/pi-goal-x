@@ -1,5 +1,4 @@
 import type { GoalAuditEvent, GoalLedgerEvent } from "./goal-ledger-events.ts";
-import type { OracleConsultState } from "./goal-oracle.ts";
 import { isActivityEvent, sameActivityEvent } from "./goal-activity.ts";
 
 export function auditApplies(latestId: string | undefined, event: GoalAuditEvent): boolean {
@@ -9,18 +8,9 @@ export function auditApplies(latestId: string | undefined, event: GoalAuditEvent
 export const GOAL_INDEX_RECENT_LIMIT = 12;
 export const GOAL_INDEX_ACTIVITY_LIMIT = 64;
 
-/** Bounded working set per goal; complete history remains in the JSONL ledger. */
-export interface GoalLedgerIndex {
-	recent: GoalLedgerEvent[];
-	activity: GoalLedgerEvent[];
-	lastActivityEvent?: GoalLedgerEvent;
-	audit?: GoalAuditEvent;
-	auditStarted?: GoalAuditEvent;
-	settledAudit?: GoalAuditEvent;
-	completion?: GoalLedgerEvent;
-	lifecycle?: GoalLedgerEvent;
-	oracle: Map<string, OracleConsultState>;
-}
+import type { GoalLedgerIndex } from "./goal-ledger-index-types.ts";
+export type { GoalLedgerIndex } from "./goal-ledger-index-types.ts";
+
 export function newGoalLedgerIndex(): GoalLedgerIndex {
 	return { recent: [], activity: [], oracle: new Map() };
 }

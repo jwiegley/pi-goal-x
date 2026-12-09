@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { goalActivityEvents, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { goalActivityEvents, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { GOAL_COMMANDS } from "./goal-controls.ts";
 import { changeGoalSetting } from "./goal-settings-menu.ts";
 import { progressSpec } from "./goal-task-tools.ts";
@@ -171,15 +171,14 @@ async function runAction(core: GoalCore, ctx: ExtensionContext, name: unknown, p
 		case "resume":
 		case "refresh": {
 			if (!core.invokeGoalCommand) return fail("unavailable", "Goal commands are not loaded in this session.");
-			await core.invokeGoalCommand(`goal-${action}`, "", ctx);
-			return { ok: true };
+			const result = await core.invokeGoalCommand(`goal-${action}`, "", ctx);
+			return result === false ? fail("rejected", "Goal command was not applied.") : {ok: true};
 		}
 		case "auditor.on":
 		case "auditor.off": {
 			if (!goal) return fail("not_focused", "No goal is focused in this session.");
-			// The terminal only toggles. A host names the state it wants.
-			if ((action === "auditor.off") !== (goal.skipAuditor === true)) core.lifecycle.toggleAuditor(ctx);
-			return { ok: true };
+			return core.lifecycle.toggleAuditor(ctx, action === "auditor.on")
+				? {ok: true} : fail("rejected", "Auditor setting could not be saved. Refresh and retry.");
 		}
 		case "audit.abort":
 			core.view.abortAudit();
@@ -195,8 +194,8 @@ async function runAction(core: GoalCore, ctx: ExtensionContext, name: unknown, p
 			// and a command that asks something uses the host's dialogs.
 			const id = GOAL_COMMANDS.find(([commandId]) => commandId === params.id)?.[0];
 			if (!id || !core.invokeGoalCommand) return fail("not_found", `Unknown goal command: ${String(params.id)}`);
-			await core.invokeGoalCommand(id, typeof params.args === "string" ? params.args : "", ctx);
-			return { ok: true };
+			const result = await core.invokeGoalCommand(id, typeof params.args === "string" ? params.args : "", ctx);
+			return result === false ? fail("rejected", "Goal command was not applied.") : {ok: true};
 		}
 		case "settings.set":
 		case "settings.unset": {

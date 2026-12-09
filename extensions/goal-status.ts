@@ -12,8 +12,8 @@ import type { GoalKeybindings } from "./settings/schema.ts";
 
 import { displayStatusLabel, truncateText } from "./goal-display.ts";
 import { t, tn } from "./i18n/index.ts";
-import type { GoalLedgerEvent, GoalLedgerEvent as LedgerEvent } from "./goal-ledger.ts";
-import { latestAuditorResultForGoal, latestAuditForGoal, latestEventsForGoal } from "./goal-ledger.ts";
+import type { GoalLedgerEvent, GoalLedgerEvent as LedgerEvent } from "./goal-ledger-core.ts";
+import { latestAuditorResultForGoal, latestAuditForGoal, latestEventsForGoal } from "./goal-ledger-core.ts";
 import type { GoalRecord, GoalTask } from "./goal-record.ts";
 import { deriveGoalDashboardModel, formatCompactTokens, formatDashboardDuration } from "./widgets/goal-dashboard-model.ts";
 import {
@@ -22,8 +22,32 @@ import {
 	renderCurrentTaskBlock,
 	renderUnfocusedDashboard,
 } from "./widgets/goal-dashboard-renderer.ts";
-import { formatCheckpointHealthReport, type CheckpointHealth } from "./goal-session-health.ts";
+import { formatCheckpointHealthReport, readSessionCheckpointHealth, type CheckpointHealth } from "./goal-session-health.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { existsSync } from "node:fs";
+import { goalStoragePath, goalStorageRoot } from "./storage/goal-root.ts";
+import { effectiveSettingsReport, loadGoalSettings } from "./settings/resolve.ts";
+import { sharedLiveRetention } from "./goal-live-retention.ts";
+import { sharedRequestTrace } from "./goal-request-trace.ts";
 
+/** Resolve command-only diagnostics on demand; buildGoalStatusText remains a pure renderer. */
+export function commandStatusText(
+	ctx: ExtensionContext, options: GoalStatusTextOptions, sessionFile: string | undefined, cacheStats: () => string | undefined,
+): string {
+	const settings = loadGoalSettings(ctx.cwd);
+	const activePath = options.goal?.activePath;
+	return buildGoalStatusText({
+		...options,
+		keybindings: settings.keybindings,
+		maxAutonomousRuns: settings.maxAutonomousRuns,
+		idleContinuationBackoff: settings.idleContinuationBackoff,
+		activeFilePresent: options.health && activePath ? existsSync(goalStoragePath(ctx, activePath)) : undefined,
+		checkpointHealth: options.health ? readSessionCheckpointHealth(sessionFile ?? "") : null,
+		checkpointSessionFile: sessionFile,
+		cacheLine: options.verbose ? [cacheStats(), sharedLiveRetention().restartNote(), sharedRequestTrace().note()].filter(Boolean).join("\n") || undefined : undefined,
+		settingsReport: options.verbose ? [...effectiveSettingsReport(ctx.cwd), t("effective goal pool: {path}", { path: goalStorageRoot(ctx) })] : [],
+	});
+}
 /** Fixed rendering width for the notify text (medium layout mode). */
 export const GOAL_STATUS_WIDTH = 78;
 
@@ -310,3 +334,47 @@ function renderTaskTreeVerbose(tasks: GoalTask[], depth = 0, currentTaskId?: str
 
 // Re-export for consumers that want the same event type.
 export type { LedgerEvent };
+
+export interface GoalRefreshState {
+	poolIds: Iterable<string>;
+	/** Revision of each pool goal, to notice an edit that keeps the same ids. */
+	revisions?: ReadonlyMap<string, number>;
+	ledgerEvents: number;
+	ledgerMalformed: number;
+	/** Stable fingerprint of the effective settings (JSON of the parsed file). */
+	settings: string;
+}
+
+export function goalRefreshText(before: GoalRefreshState, after: GoalRefreshState): string {
+	const changes = diffGoalRefreshState(before, after);
+	return changes.length > 0
+		? t("goal-refresh: re-read caches from disk — {count} change(s):\n{changes}", { count: changes.length, changes: changes.map(c => `  - ${c}`).join("\n") })
+		: t("goal-refresh: no changes detected — caches were already current.");
+}
+/**
+ * Pure diff of a goal-refresh cycle (before invalidation vs after re-read).
+ * Unit-testable without the command harness; the command renders the changes.
+ */
+export function diffGoalRefreshState(before: GoalRefreshState, after: GoalRefreshState): string[] {
+	const changes: string[] = [];
+	const beforeIds = new Set(before.poolIds);
+	const afterIds = new Set(after.poolIds);
+	const added = [...afterIds].filter((id) => !beforeIds.has(id)).sort();
+	const removed = [...beforeIds].filter((id) => !afterIds.has(id)).sort();
+	if (added.length > 0) changes.push(t("pool: {count} goal(s) added — {ids}", { count: added.length, ids: added.join(", ") }));
+	if (removed.length > 0) changes.push(t("pool: {count} goal(s) removed — {ids}", { count: removed.length, ids: removed.join(", ") }));
+	for (const [id, revision] of after.revisions ?? []) {
+		const old = before.revisions?.get(id);
+		if (old !== undefined && old !== revision) changes.push(t("pool: {id} changed on disk (revision {before} -> {after})", { id, before: old, after: revision }));
+	}
+	if (after.ledgerEvents !== before.ledgerEvents) {
+		changes.push(t("ledger: {before} -> {after} events", { before: before.ledgerEvents, after: after.ledgerEvents }));
+	}
+	if (after.ledgerMalformed !== before.ledgerMalformed) {
+		changes.push(t("ledger: malformed entries {before} -> {after}", { before: before.ledgerMalformed, after: after.ledgerMalformed }));
+	}
+	if (before.settings !== after.settings) {
+		changes.push(t("settings: effective settings changed (external edit)"));
+	}
+	return changes;
+}

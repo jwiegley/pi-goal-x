@@ -188,18 +188,18 @@ export class GoalScheduler {
 	}
 
 	/** Only explicit user resume resets spent allowance, including while already active/waiting. */
-	resume(ctx: ExtensionContext): boolean {
-		this.idleStreak = 0;
+	resume(ctx: ExtensionContext, commit = (change: (goal: GoalRecord) => GoalRecord): GoalRecord | null => this.write(ctx, change)): boolean {
 		invalidateGoalSettingsCache();
 		if (this.limit(ctx) === 0) { ctx.ui.notify(this.allowanceReason(ctx).notice, "warning"); return false; }
 		try {
-			this.cancelTimer();
-			this.core.runtime.clearContinuationState();
-			this.write(ctx, g => {
+			if (!commit(g => {
 				if (g.status === "complete" || budgetReached(g)) throw new Error("A completed or token-budget-limited goal cannot resume.");
 				return { ...g, status: "active", autoContinue: true, stopReason: undefined, pauseReason: undefined, pauseSuggestedAction: undefined,
 					scheduler: { ...newGoalScheduler(this.owner(ctx)), phase: "ready", decision: { kind: "ready", purpose: "kickoff" } } };
-			});
+			})) return false;
+			this.idleStreak = 0;
+			this.cancelTimer();
+			this.core.runtime.clearContinuationState();
 			this.core.interruption.resumed(ctx);
 			// A resume during host work waits for settlement; another model turn
 			// still invalidates it through turn(), just like a declaration.

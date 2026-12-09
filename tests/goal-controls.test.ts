@@ -20,10 +20,10 @@ import { goalDialogControls } from "../extensions/goal-dialog-controls.ts";
 import { showEscapeDialog } from "../extensions/widgets/goal-escape-dialog.ts";
 import { runGoalQuestionnaire } from "../extensions/goal-questionnaire.ts";
 import { fitDialogLines } from "../extensions/goal-dialog-fit.ts";
-import { detailedSummary } from "../extensions/goal-format.ts";
+import { detailedSummary } from "../extensions/goal-detail.ts";
 import { formatRecoveryReport, runRecoveryReport } from "../extensions/goal-recovery.ts";
 import { tempDir } from "./support/fs.ts";
-
+import { acquireGoalLock } from "../extensions/storage/goal-lock.ts";
 const ESC = "\x1b", ENTER = "\r", DOWN = "\x1b[B", TAB = "\t";
 const F6 = "\x1b[17~";
 
@@ -154,6 +154,24 @@ test("custom command roots register once, complete subcommands and keep settings
 	} finally { h.close(); }
 });
 
+for (const order of ["together", "goal-first", "turn-first"] as const) test(`${order}: rejected keyboard pause consumes Escape without aborting`, async () => {
+	const h = fixture({pauseOrder: order});
+	let lock: ReturnType<typeof acquireGoalLock> | undefined;
+	try {
+		await h.start();
+		if (order === "turn-first") h.press(ESC);
+		const aborts = h.aborts();
+		const held = h.core.interruption.isHeld();
+		lock = acquireGoalLock(h.ctx, h.core.state.goal!.id);
+		assert.deepEqual(h.press(ESC), {consume: true});
+		assert.equal(h.aborts(), aborts);
+		assert.equal(h.core.interruption.isHeld(), held);
+		assert.equal(h.core.state.goal?.status, "active");
+		lock.release(); lock = undefined;
+		h.press(ESC);
+		assert.equal(h.core.state.goal?.status, "paused");
+	} finally { lock?.release(); h.close(); }
+});
 for (const order of ["together", "goal-first", "turn-first"] as const) test(`${order}: pause sequence during a running turn`, async () => {
 	const h = fixture({ pauseOrder: order });
 	try {
@@ -570,7 +588,7 @@ test("custom dashboard, audit and dialog keys dispatch every advertised action",
 			let called: string | undefined;
 			h.core.view.isDashboardExpanded = () => action.context === "expanded";
 			h.core.view.toggleDashboardExpanded = () => { called = "toggleExpand"; };
-			h.core.lifecycle.toggleAuditor = () => { called = "toggleAuditor"; };
+			h.core.lifecycle.toggleAuditor = () => { called = "toggleAuditor"; return true; };
 			h.core.view.abortAudit = () => { called = "interruptAudit"; };
 			if (action.context === "audit") h.core.view.auditProgress = {} as never;
 			h.core.view.widgetRef.current = {
@@ -588,9 +606,11 @@ test("custom dashboard, audit and dialog keys dispatch every advertised action",
 test("questionnaire submit, text cancellation and paging hints match remapped keys", async () => {
 	const h = fixture({ keybindings: { dialog: { confirm: "f6", cancel: "f7", pageUp: "f8", pageDown: "f9" } } });
 	try {
-		let component: { render(width: number): string[]; handleInput(data: string): void } | undefined;
+		let component: { render(width: number): readonly string[]; handleInput(data: string): void } | undefined;
 		h.ctx.ui.custom = (factory => new Promise(resolve => {
-			component = factory(createMockTUI({ terminalRows: 32 }).tui, createMockTheme(), getKeybindings() as never, resolve) as typeof component;
+			const created = factory(createMockTUI({ terminalRows: 32 }).tui, createMockTheme(), getKeybindings() as never, resolve);
+			assert.ok(!(created instanceof Promise), "dialog must construct synchronously");
+			component = created as typeof component;
 		})) as typeof h.ctx.ui.custom;
 		const question = { id: "one", question: "First?", options: ["Yes"], allowCustom: false };
 		const result = runGoalQuestionnaire(h.ctx, [question, { ...question, id: "two", question: "Second?" }]);
@@ -615,9 +635,11 @@ test("letter-based dialog controls preserve answer text, cursor keys and native 
 		assert.equal(controls.matches("\x01", "next", true), false);
 		assert.equal(controls.cancelEditing("q"), false);
 		assert.equal(controls.cancelEditing(ESC), true);
-		let component: { render(width: number): string[]; handleInput(data: string): void } | undefined;
+		let component: { render(width: number): readonly string[]; handleInput(data: string): void } | undefined;
 		h.ctx.ui.custom = (factory => new Promise(resolve => {
-			component = factory(createMockTUI({ terminalRows: 32 }).tui, createMockTheme(), getKeybindings() as never, resolve) as typeof component;
+			const created = factory(createMockTUI({ terminalRows: 32 }).tui, createMockTheme(), getKeybindings() as never, resolve);
+			assert.ok(!(created instanceof Promise), "dialog must construct synchronously");
+			component = created as typeof component;
 		})) as typeof h.ctx.ui.custom;
 		const result = runGoalQuestionnaire(h.ctx, [{ id: "first", question: "First answer?", options: [] }, { id: "second", question: "Second answer?", options: [] }]);
 		for (const letter of "qnp") component!.handleInput(letter);

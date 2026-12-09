@@ -19,13 +19,16 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { assertSafeFileAncestors, atomicWriteRegularFile, readRegularFile } from "./safe-fs.ts";
+import { assertSafeFileAncestors, atomicWriteRegularFile, readRegularFile, type RegularFileIdentity } from "./safe-fs.ts";
 import { ensureGoalStorageDirectory, goalPoolSnapshotPath, isExternalGoalStorage } from "./goal-root.ts";
 import { isActiveGoalFileName, type GoalFileContext } from "./goal-paths.ts";
 import { normalizeRelPath, type GoalRecord } from "../goal-record.ts";
 
 interface PoolSnapshot {
-	version: 1;
+	version: 3;
+	legacy: boolean;
+	generation: string;
+	files: Record<string, RegularFileIdentity>;
 	dirMtimeMs: number;
 	goals: GoalRecord[];
 }
@@ -41,7 +44,7 @@ export function legacyPath(root: string): string {
 function parseSnapshot(text: string): PoolSnapshot | null {
 	try {
 		const data = JSON.parse(text) as Partial<PoolSnapshot>;
-		if (data.version === 1 && Array.isArray(data.goals) && typeof data.dirMtimeMs === "number") return data as PoolSnapshot;
+		if (data.version === 3 && typeof data.generation === "string" && !!data.files && typeof data.files === "object" && !Array.isArray(data.files) && data.legacy === false && Array.isArray(data.goals) && data.goals.every(goal => goal !== null && typeof goal === "object" && typeof goal.id === "string") && typeof data.dirMtimeMs === "number") return data as PoolSnapshot;
 	} catch {
 		// corrupt: the caller falls back to a full scan
 	}
@@ -127,28 +130,28 @@ function writeSnapshotSync(ctx: GoalFileContext, root: string, snapshot: PoolSna
 	removeLegacySnapshot(ctx, root);
 }
 
-export function writePoolSnapshotSyncChecked(ctx: GoalFileContext, root: string, goals: GoalRecord[]): void {
-	writeSnapshotSync(ctx, root, { version: 1, dirMtimeMs: fs.lstatSync(root).mtimeMs, goals });
+export function writePoolSnapshotSyncChecked(ctx: GoalFileContext, root: string, goals: GoalRecord[], legacy: boolean, generation: string, files: Record<string, RegularFileIdentity>): void {
+	writeSnapshotSync(ctx, root, { version: 3, legacy, generation, files, dirMtimeMs: fs.lstatSync(root).mtimeMs, goals });
 }
 
-export function writePoolSnapshotSync(ctx: GoalFileContext, root: string, goals: GoalRecord[]): void {
+export function writePoolSnapshotSync(ctx: GoalFileContext, root: string, goals: GoalRecord[], legacy: boolean, generation: string, files: Record<string, RegularFileIdentity>): void {
 	try {
-		writeSnapshotSync(ctx, root, { version: 1, dirMtimeMs: fs.lstatSync(root).mtimeMs, goals });
+		writeSnapshotSync(ctx, root, { version: 3, legacy, generation, files, dirMtimeMs: fs.lstatSync(root).mtimeMs, goals });
 	} catch {
 		// best-effort
 	}
 }
 
-export async function writePoolSnapshotAsync(ctx: GoalFileContext, root: string, goals: GoalRecord[]): Promise<void> {
-	writePoolSnapshotSync(ctx, root, goals);
+export async function writePoolSnapshotAsync(ctx: GoalFileContext, root: string, goals: GoalRecord[], legacy: boolean, generation: string, files: Record<string, RegularFileIdentity>): Promise<void> {
+	writePoolSnapshotSync(ctx, root, goals, legacy, generation, files);
 }
 
 /** Merge a delta (a written goal or a removal) into the persisted snapshot. */
 export function updatePoolSnapshotSync(ctx: GoalFileContext, root: string, mutate: (goals: GoalRecord[]) => GoalRecord[]): void {
-	const snapshot = readPoolSnapshotSync(ctx, root);
-	if (!snapshot) return; // no snapshot yet: the next cold read scans and writes one
-	snapshot.goals = mutate(snapshot.goals);
 	try {
+		const snapshot = readPoolSnapshotSync(ctx, root);
+		if (!snapshot) return; // no snapshot yet: the next cold read scans and writes one
+		snapshot.goals = mutate(snapshot.goals);
 		snapshot.dirMtimeMs = fs.lstatSync(root).mtimeMs;
 		writeSnapshotSync(ctx, root, snapshot);
 	} catch {

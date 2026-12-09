@@ -46,6 +46,7 @@ const EVENT_FIELDS: Record<GoalLedgerEvent["type"], Record<string, Check>> = {
 	oracle_result: { goalId: str, fingerprint: str, adviceId: str, disposition, summary: str },
 	oracle_failed: { goalId: str, fingerprint: str, attempt: num, errorCode: oneOf("config", "provider", "aborted", "invalid_output"), message: str },
 	oracle_followup_attempted: { goalId: str, fingerprint: str, adviceId: str, firstToolName: str },
+	ledger_event_omitted: { goalId: str, createdAt: str, eventType: str, omissionId: str, reason: oneOf("encoding", "line_size") },
 };
 
 /** The field checks of each event type as arrays, so validating an event allocates nothing. */

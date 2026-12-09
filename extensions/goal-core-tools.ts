@@ -1,20 +1,16 @@
 import { planUpdateGoal } from "./goal-tool-inputs.ts";
 import { commandHint } from "./goal-controls.ts";
 import { schedulerSummary } from "./goal-scheduler-state.ts";
-import { goalDetailPage, type GoalDetailSection } from "./goal-detail.ts";
-import { taskIndex } from "./goal-task-index.ts";
 import { CREATE_GOAL_TOOL, GET_GOAL_TOOL, UPDATE_GOAL_TOOL } from "./goal-tool-defs.ts";
 import { defineTool, type AgentToolResult, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatDuration, formatTokenValue, statusLabel, truncateText } from "./goal-display.ts";
 import { extractVerificationContract } from "./goal-contract.ts";
-import { buildGoalHistoryBlock, buildGoalTaskDetailBlock, detailedSummary, goalDetails, goalTextResult } from "./goal-format.ts";
-import { modelBudgetLine } from "./goal-accounting.ts";
-import { buildGoalCreatedReport, buildTaskSummary, sisyphusStepProgress } from "./goal-policy.ts";
-import { buildUnfocusedOpenGoalsSummary, otherOpenGoalCount } from "./goal-pool.ts";
-import { MAX_GOAL_INDEX_EVENTS, readGoalLedgerForGoal } from "./goal-ledger.ts";
+import type { GoalDetailSection } from "./goal-detail.ts";
+import { statusLabel } from "./goal-display.ts";
+import { goalTextResult } from "./goal-format.ts";
+import { otherOpenGoalCount } from "./goal-pool.ts";
+import { MAX_GOAL_INDEX_EVENTS, readGoalLedgerForGoal } from "./goal-ledger-core.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
-import { deriveTasksFromObjective } from "./goal-task-derive.ts";
-import { type GoalRecord, type GoalTask, validateTokenBudgetInput } from "./goal-record.ts";
+import { type GoalRecord, validateTokenBudgetInput } from "./goal-record.ts";
 import type { GoalCompletionCore } from "./goal-completion.ts";
 import type {
 	GoalDiskSync,
@@ -44,14 +40,6 @@ type CoreToolsCore = GoalCompletionCore &
 	ViewSlice<"goalForDisplay">;
 import { runGoalAgentPauseFlow, runGoalBlockedFlow } from "./goal-update-flows.ts";
 
-/** Current + first-pending (excluding current) task pointers for concise get_goal. */
-function conciseTaskPointers(goal: GoalRecord): { findCurrentTask?: GoalTask; firstPendingTask?: GoalTask } {
-	if (!goal.taskList) return {};
-	const index = taskIndex(goal.taskList.tasks);
-	const firstPendingTask = index.pending.find(task => task.id !== goal.currentTaskId);
-	const findCurrentTask = goal.currentTaskId ? index.byId.get(goal.currentTaskId) : undefined;
-	return { findCurrentTask, firstPendingTask };
-}
 
 /** The first two lines of every get_goal state read: identity and scheduler. */
 function goalHeaderLines(core: CoreToolsCore, ctx: ExtensionContext, view: GoalRecord): string[] {
@@ -62,81 +50,11 @@ function goalHeaderLines(core: CoreToolsCore, ctx: ExtensionContext, view: GoalR
 	];
 }
 
-/** Full legacy get_goal output. */
-function verboseGoalLines(core: CoreToolsCore, ctx: ExtensionContext, view: GoalRecord, includeHistory: boolean): string[] {
-	const lines = goalHeaderLines(core, ctx, view);
-	lines.push(`Objective: ${view.objective}`, "");
-	lines.push(`Status: ${statusLabel(view)}`);
-	lines.push(`Mode: ${view.sisyphus ? "sisyphus" : "regular"}`);
-	if (view.sisyphus) {
-		// E6: sisyphus ordered-step progress.
-		const steps = sisyphusStepProgress(view);
-		if (steps) lines.push(`At step: ${steps.current} of ${steps.total}`);
-	}
-	const usageBits: string[] = [];
-	if (view.usage.activeSeconds > 0) usageBits.push(formatDuration(view.usage.activeSeconds));
-	if (view.usage.tokensUsed > 0) usageBits.push(formatTokenValue(view.usage.tokensUsed));
-	lines.push(`Cumulative goal usage (not context occupancy): ${usageBits.length > 0 ? usageBits.join(" · ") : "none"}`);
-	const budget = modelBudgetLine(view);
-	if (budget) lines.push(`Budget: ${budget}`);
-	if (view.taskList) {
-		lines.push(`Tasks: ${buildTaskSummary(view.taskList)}`);
-		// F1: task-detail block mirroring the widget.
-		const detail = buildGoalTaskDetailBlock(view);
-		if (detail) lines.push("", detail);
-	}
-	if (view.verificationContract?.trim()) lines.push(`Verification contract: ${view.verificationContract.trim()}`);
-	if (view.status === "paused" || view.status === "blocked") {
-		if (view.pauseReason) lines.push(`Blocker: ${view.pauseReason}`);
-		if (view.pauseSuggestedAction) lines.push(`Suggested action: ${view.pauseSuggestedAction}`);
-	}
-	if (view.activePath) lines.push(`Path: ${view.activePath}`);
-	if (view.archivedPath) lines.push(`Archive: ${view.archivedPath}`);
-	const otherCount = otherOpenGoalCount(core.state.goalsById, core.state.focusedGoalId);
-	if (otherCount > 0) lines.push(`Other open goals: ${otherCount} (user can run ${commandHint("goal-list", core.loadedCommands)} or ${commandHint("goal-focus", core.loadedCommands)})`);
-	lines.push("");
-	lines.push("Lifecycle: call update_goal({status: \"complete\"}) only when every requirement is satisfied — the independent auditor verifies from actual evidence. Call update_goal({status: \"blocked\"}) only after the same blocker recurs on three consecutive goal turns. User commands handle pause/resume/clear/focus.");
-	// E1: goal history (last audit verdict + recent lifecycle events).
-	if (includeHistory) {
-		const history = buildGoalHistoryBlock(view, readGoalLedgerForGoal(ctx, view.id).events);
-		if (history) lines.push("", history);
-	}
-	return lines;
-}
-
-/** Compact state read; full requirements remain available through detail pages. */
-function compactGoalLines(core: CoreToolsCore, ctx: ExtensionContext, view: GoalRecord, includeHistory: boolean): string[] {
-	const lines = goalHeaderLines(core, ctx, view);
-	lines.push(`Objective: ${truncateText(view.objective, 180)}${view.objective.length > 180 ? " (full: get_goal section=objective)" : ""}`);
-	if (view.taskList) {
-		const { findCurrentTask, firstPendingTask } = conciseTaskPointers(view);
-		if (findCurrentTask) {
-			const contract = findCurrentTask.verificationContract ? ` — contract: ${truncateText(findCurrentTask.verificationContract, 240)}` : "";
-			lines.push(`Current task: ${findCurrentTask.id} — ${truncateText(findCurrentTask.title, 180)}${contract}`);
-		}
-		if (firstPendingTask) {
-			lines.push(`Next pending: ${firstPendingTask.id} — ${truncateText(firstPendingTask.title, 180)}`);
-		}
-		lines.push(`Tasks: ${buildTaskSummary(view.taskList)}`);
-	} else if (view.currentTaskId) {
-		lines.push(`Current task: ${view.currentTaskId}`);
-	}
-	const budget = modelBudgetLine(view);
-	if (budget) lines.push(`Budget: ${budget}`);
-	if ((view.status === "paused" || view.status === "blocked") && view.pauseReason) {
-		lines.push(`Blocker: ${view.pauseReason}`);
-	}
-	if (includeHistory) {
-		const history = buildGoalHistoryBlock(view, readGoalLedgerForGoal(ctx, view.id).events);
-		if (history) lines.push(history);
-	}
-	return lines;
-}
 
 export function registerCoreTools(
 	core: CoreToolsCore,
 	deps: {
-		runGoalCompletionFlow: (core: GoalCompletionCore, ctx: ExtensionContext, completionSummary?: string) => Promise<AgentToolResult<unknown>>;
+		runGoalCompletionFlow: (core: GoalCompletionCore, ctx: ExtensionContext, completionSummary?: string, signal?: AbortSignal) => Promise<AgentToolResult<unknown>>;
 	},
 ): void {
 	const { pi } = core;
@@ -153,22 +71,25 @@ export function registerCoreTools(
 			const verbose = params.verbose === true;
 			if (!view) {
 				const unfocusedCount = otherOpenGoalCount(core.state.goalsById, null);
-				const text = unfocusedCount > 0
-					? `${buildUnfocusedOpenGoalsSummary(unfocusedCount)}\n\nCall create_goal with the objective to create and focus a new goal, or ask the user to run ${commandHint("goal-focus", core.loadedCommands)} to choose an open goal.`
-					: "No goal is set in this session. Call create_goal with the objective when the user explicitly asks to start a persistent goal.";
-				return goalTextResult(text, view);
+				const focusCommand = commandHint("goal-focus", core.loadedCommands);
+				const { unfocusedGoalText } = await import("./goal-detail.ts");
+				return goalTextResult(unfocusedGoalText(unfocusedCount, focusCommand), view);
 			}
 			if (params.section && params.section !== "summary") {
 				if (!["objective", "tasks", "history"].includes(params.section)) return goalTextResult("Unknown goal section.", view);
 				const history = params.section === "history" ? readGoalLedgerForGoal(ctx, view.id, { maxEvents: MAX_GOAL_INDEX_EVENTS }) : undefined;
-				const page = goalDetailPage(view, {section: params.section, task_id: taskId, cursor: params.cursor}, history?.events, history?.revision);
-				const text = history?.truncated ? `Earlier history lies outside the retained window.\n\n${page.text}` : page.text;
-				return {content: [{type: "text", text}], details: {...goalDetails(view), ...(page.ok ? {page: {content: page.content, nextCursor: page.nextCursor, totalChars: page.totalChars}} : {})}};
+				const query = {section: params.section, task_id: taskId, cursor: params.cursor};
+				const { goalDetailResult } = await import("./goal-detail.ts");
+				return goalDetailResult(view, query, history);
 			}
 			if (params.cursor || taskId) return goalTextResult("Use section=objective, tasks, or history for detail retrieval; task_id requires tasks.", view);
-			const lines = verbose && !params.section
-				? verboseGoalLines(core, ctx, view, params.include_history === true || verbose)
-				: compactGoalLines(core, ctx, view, Boolean(params.include_history));
+			const full = verbose && !params.section;
+			const header = goalHeaderLines(core, ctx, view);
+			const events = full || params.include_history ? readGoalLedgerForGoal(ctx, view.id).events : undefined;
+			const others = full ? otherOpenGoalCount(core.state.goalsById, core.state.focusedGoalId) : 0;
+			const otherGoals = others > 0 ? `Other open goals: ${others} (user can run ${commandHint("goal-list", core.loadedCommands)} or ${commandHint("goal-focus", core.loadedCommands)})` : "";
+			const { verboseGoalLines, compactGoalLines } = await import("./goal-detail.ts");
+			const lines = full ? verboseGoalLines(header, view, events ?? [], otherGoals) : compactGoalLines(header, view, events);
 			return goalTextResult(lines.join("\n"), view);
 		},
 	}));
@@ -200,17 +121,8 @@ export function registerCoreTools(
 			);
 			const created = core.state.goal;
 			const otherCount = otherOpenGoalCount(core.state.goalsById, core.state.focusedGoalId);
-			const otherLine = otherCount > 0
-				? `\n${otherCount} other open goal${otherCount === 1 ? "" : "s"} remain in .pi/goals — this goal is now the session focus.`
-				: "";
-			// F2: the agent path stays tool-driven — surface the derivable task plan
-			// as guidance so the agent proposes it via set_goal_tasks.
-			const derived = !created?.taskList ? deriveTasksFromObjective(cleanedObjective) : null;
-			const bootstrapLine = derived && derived.length > 0
-				? `\n\nThe objective contains ${derived.length} ordered step${derived.length === 1 ? "" : "s"}; propose them as the task tree with set_goal_tasks if the user wants tracked milestones.`
-				: "";
-			const report = buildGoalCreatedReport({ objective: created?.objective ?? objective, detailedSummary: detailedSummary(created), tokenBudget: created?.tokenBudget });
-			return goalTextResult(`${report}${bootstrapLine}${otherLine}`, created, true);
+			const { createdGoalText } = await import("./goal-detail.ts");
+			return goalTextResult(createdGoalText(created, objective, cleanedObjective, otherCount), created, true);
 		},
 	}));
 
@@ -219,16 +131,19 @@ export function registerCoreTools(
 	// blocked and paused → agent-initiated states that stop continuation.
 	pi.registerTool(defineTool({
 		...UPDATE_GOAL_TOOL,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const planned = planUpdateGoal(params);
 			if (!planned.ok) return {isError: true, content: [{type: "text", text: planned.message}], details: {}, terminate: false};
-			core.goalService.flushTurn(ctx);
 			const plan = planned.plan;
+			if (plan.action === "blocked") {
+				const error = core.goalService.flushForAudit(ctx);
+				if (error) return goalTextResult(error, core.state.goal, false);
+			} else core.goalService.flushTurn(ctx);
 			switch (plan.action) {
 				case "continuation": return core.scheduler.declare(ctx, plan.continuation);
-				case "blocked": return runGoalBlockedFlow(core, ctx, plan.reason, plan.attemptedActions);
+				case "blocked": return runGoalBlockedFlow(core, ctx, plan.reason, plan.attemptedActions, undefined, signal);
 				case "paused": return runGoalAgentPauseFlow(core, ctx, plan.reason, plan.suggestedAction);
-				case "complete": return deps.runGoalCompletionFlow(core, ctx, plan.completionSummary);
+				case "complete": return deps.runGoalCompletionFlow(core, ctx, plan.completionSummary, signal);
 			}
 		},
 	}));

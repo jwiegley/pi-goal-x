@@ -143,13 +143,13 @@ describe("usage baseline", () => {
 	it("measures from the tracked usage, or from the disk when none is tracked for the goal", () => {
 		const baseline = new UsageBaseline();
 		const current = goal("a", { usage: { tokensUsed: 100, activeSeconds: 10 } });
-		const disk = goal("a", { usage: { tokensUsed: 60, activeSeconds: 6 } });
+		const disk = { ...current, usage: { tokensUsed: 60, activeSeconds: 6 } };
 		assert.deepEqual(baseline.deltaFor(current, disk), { tokens: 40, seconds: 4 });
-		baseline.track("a", { tokensUsed: 90, activeSeconds: 9 });
+		baseline.track({ ...current, usage: { tokensUsed: 90, activeSeconds: 9 } });
 		assert.deepEqual(baseline.deltaFor(current, disk), { tokens: 10, seconds: 1 });
-		baseline.track("other", { tokensUsed: 0, activeSeconds: 0 });
+		baseline.track({ ...current, createdAt: "2030-01-01T00:00:00.000Z", usage: { tokensUsed: 0, activeSeconds: 0 } });
 		assert.deepEqual(baseline.deltaFor(current, disk), { tokens: 40, seconds: 4 });
-		baseline.track("a", { tokensUsed: 90, activeSeconds: 9 });
+		baseline.track({ ...current, usage: { tokensUsed: 90, activeSeconds: 9 } });
 		baseline.clear();
 		assert.deepEqual(baseline.deltaFor(current, disk), { tokens: 40, seconds: 4 });
 	});

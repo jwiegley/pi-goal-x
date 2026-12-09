@@ -156,7 +156,7 @@ function startupFiles(entry: string): Map<string, number> {
 	const visit = (file: string) => {
 		if (seen.has(file)) return;
 		const text = readFileSync(file, "utf8");
-		seen.set(file, text.length);
+		seen.set(file, Buffer.byteLength(text, "utf8"));
 		const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
 		for (const statement of source.statements) {
 			let specifier: string | undefined;
@@ -182,7 +182,7 @@ test("only the light shell loads at startup; the engine and its code load when u
 	const root = path.resolve(import.meta.dirname, "../extensions");
 	const loaded = startupFiles(path.join(root, "goal-shell.ts"));
 	const names = new Set([...loaded.keys()].map(file => path.relative(root, file)));
-	for (const lazy of ["goal-auditor.ts", "goal-status.ts", "goal-recovery.ts", path.join("widgets", "goal-controls-dialog.ts"), "goal-engine.ts", "goal-state.ts", "goal-events.ts", "goal-commands.ts", "goal-core-tools.ts", "goal-scheduler.ts", "goal-ledger.ts", path.join("settings", "resolve.ts"), "goal-settings-menu.ts", "goal-rpc.ts"]) {
+	for (const lazy of ["goal-detail.ts", "goal-completion.ts", "goal-session-health.ts", path.join("questionnaire", "basic-dialogs.ts"), "goal-auditor.ts", "goal-status.ts", "goal-recovery.ts", path.join("widgets", "goal-controls-dialog.ts"), "goal-engine.ts", "goal-state.ts", "goal-events.ts", "goal-commands.ts", "goal-core-tools.ts", "goal-scheduler.ts", "goal-ledger.ts", path.join("settings", "resolve.ts"), "goal-settings-menu.ts", "goal-rpc.ts"]) {
 		assert.ok(!names.has(lazy), `${lazy} loads at startup; load it from the engine`);
 	}
 	// jiti compiles about 3-5ms per KB on the first start after an install, so this is the cold-start cost.

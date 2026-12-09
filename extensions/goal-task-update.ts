@@ -1,5 +1,5 @@
 import { nowIso, type GoalRecord, type GoalTask } from "./goal-record.ts";
-import type { GoalLedgerEvent } from "./goal-ledger.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { findTaskInTree, updateTaskInTree } from "./goal-policy.ts";
 import type { GoalTaskUpdateSpec } from "./goal-service-types.ts";
 

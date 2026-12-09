@@ -4,6 +4,8 @@ import * as path from "node:path";
 import test from "node:test";
 
 import { createGoal, type GoalRecord } from "../extensions/goal-record.ts";
+import { updatePoolSnapshotSync } from "../extensions/storage/goal-pool-snapshot.ts";
+import { serializeGoalFile } from "../extensions/storage/goal-file-format.ts";
 import {
 	invalidateGoalPoolCache,
 	parseGoalFile,
@@ -27,6 +29,42 @@ function snapshotPaths(cwd: string): { newPath: string; legacyPath: string; goal
 	return { newPath: path.join(cwd, ".pi", SNAPSHOT_NAME), legacyPath: path.join(goalsDir, SNAPSHOT_NAME), goalsDir };
 }
 
+test("corrupt snapshot cannot fail an already published goal write", () => {
+	const cwd = tempCwd();
+	try {
+		writeGoal(cwd, "initial");
+		invalidateGoalPoolCache();
+		readActiveGoalPool({cwd});
+		const snapshotPath = snapshotPaths(cwd).newPath;
+		const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+		snapshot.goals = [null];
+		fs.writeFileSync(snapshotPath, JSON.stringify(snapshot));
+		assert.doesNotThrow(() => writeGoal(cwd, "next"));
+	} finally { removeDir(cwd); }
+});
+
+test("overlapping snapshot deltas cannot lose another goal update", () => {
+	const cwd = tempCwd();
+	try {
+		writeGoal(cwd, "one"); writeGoal(cwd, "two");
+		invalidateGoalPoolCache();
+		const original = [...readActiveGoalPool({cwd}).values()];
+		assert.equal(original.length, 2);
+		const [a, b] = original.map(goal => ({...goal, revision: (goal.revision ?? 0) + 1}));
+		assert.ok(a && b);
+		for (const goal of [a, b]) fs.writeFileSync(path.join(cwd, goal.activePath!), serializeGoalFile(goal));
+		const root = snapshotPaths(cwd).goalsDir;
+		updatePoolSnapshotSync({cwd}, root, goals => {
+			updatePoolSnapshotSync({cwd}, root, inner => inner.map(goal => goal.id === b.id ? b : goal));
+			return goals.map(goal => goal.id === a.id ? a : goal);
+		});
+		invalidateGoalPoolCache();
+		const cold = readActiveGoalPool({cwd});
+		assert.equal(cold.get(a.id)?.revision, a.revision);
+		assert.equal(cold.get(b.id)?.revision, b.revision);
+	} finally { removeDir(cwd); }
+});
+
 test("pool snapshot lives outside the watched goals dir and records its mtime", () => {
 	const cwd = tempCwd();
 	try {
@@ -45,22 +83,24 @@ test("pool snapshot lives outside the watched goals dir and records its mtime", 
 		// fallback) holds exactly when the recorded dir mtime matches the live
 		// one — and the snapshot's own write no longer perturbs that key.
 		assert.equal(snapshot.dirMtimeMs, goalsDirStat.mtimeMs, "dir mtime key matches after the snapshot write");
-		assert.equal(snapshot.version, 1);
+		assert.equal(snapshot.version, 3);
 		assert.equal(snapshot.goals.length, 1);
 	} finally {
 		removeDir(cwd);
 	}
 });
 
-test("pool snapshot: a subsequent goal write keeps the fast-path key valid", () => {
+test("pool snapshot: a subsequent goal write rebuilds a valid cold-read key", () => {
 	const cwd = tempCwd();
 	try {
 		writeGoal(cwd, "g1");
 		invalidateGoalPoolCache();
 		readActiveGoalPool({ cwd }); // cold: full scan + snapshot write
 
-		// Another extension write (updatePoolSnapshotSync path).
+		// A mutation invalidates the old generation; the next cold read rebuilds it.
 		writeGoal(cwd, "g2");
+		invalidateGoalPoolCache();
+		assert.equal(readActiveGoalPool({cwd}).size, 2);
 		const snapshot = JSON.parse(fs.readFileSync(snapshotPaths(cwd).newPath, "utf8"));
 		const goalsDirStat = fs.lstatSync(snapshotPaths(cwd).goalsDir);
 		assert.equal(snapshot.dirMtimeMs, goalsDirStat.mtimeMs, "delta update keeps the mtime key fresh");
@@ -138,4 +178,22 @@ test("pool snapshot: writing removes the legacy in-dir file", () => {
 	} finally {
 		removeDir(cwd);
 	}
+});
+
+for (const excluded of ["complete", "malformed"] as const) test(`cold snapshot notices an excluded file becoming active (${excluded})`, () => {
+	const cwd = tempCwd();
+	try {
+		const ctx = {cwd};
+		writeGoal(cwd, "seed");
+		const goal = createGoal({objective: "Previously excluded", autoContinue: false, sisyphus: false});
+		const rel = ".pi/goals/active_goal_123_excluded.md", file = path.join(cwd, rel);
+		const active = {...goal, activePath: rel};
+		fs.writeFileSync(file, excluded === "complete" ? serializeGoalFile({...active, status: "complete"}) : "invalid");
+		invalidateGoalPoolCache();
+		assert.equal(readActiveGoalPool(ctx).has(goal.id), false);
+		assert.ok(fs.existsSync(snapshotPaths(cwd).newPath), "fixture published a snapshot");
+		fs.writeFileSync(file, serializeGoalFile(active));
+		invalidateGoalPoolCache();
+		assert.equal(readActiveGoalPool(ctx).get(goal.id)?.objective, active.objective);
+	} finally {removeDir(cwd);}
 });

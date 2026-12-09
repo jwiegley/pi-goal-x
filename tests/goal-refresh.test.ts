@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { diffGoalRefreshState, type GoalRefreshState } from "../extensions/goal-commands.ts";
+import { diffGoalRefreshState, type GoalRefreshState } from "../extensions/goal-status.ts";
 
 const settings = JSON.stringify({ subtaskDepth: 2, provider: "anthropic" });
 

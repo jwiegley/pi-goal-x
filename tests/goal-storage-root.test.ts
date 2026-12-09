@@ -114,6 +114,17 @@ test("default paths stay compatible; root configuration honors environment prece
 	assert.equal(loadGoalSettings(b.cwd, {}).goalsRoot, f.root);
 });
 
+test("external token charges use the configured project pool", async t => {
+	const f = fixture(t), storage = f.context("auditor");
+	const goal = writeActiveGoalFile(storage, createGoal({objective: "Configured pool", autoContinue: false, sisyphus: false}));
+	const core = createGoalCore({getActiveTools: () => [], setActiveTools() {}, appendEntry() {}} as any);
+	const ctx = {...storage, hasUI: false, ui: {setStatus() {}, setWidget() {}, notify() {}}, sessionManager: {...storage.sessionManager, getBranch: () => [{type: "custom", customType: "pi-goal-focus", data: {...goalFocusDetails(goal.id, "created"), storageRoot: f.root}}]}} as any;
+	await core.focus.load(ctx);
+	assert.equal(core.progress.chargeTokens(ctx, 123).persisted, true);
+	invalidateGoalPoolCache();
+	assert.equal(readActiveGoalPool(storage).get(goal.id)?.usage.tokensUsed, 123);
+	assert.equal(fs.existsSync(path.join(storage.cwd, ".pi/goals")), false);
+});
 
 test("shared worktrees reject stale revisions and refresh the winning write", async t => {
 	const f = fixture(t), a = f.context("writer-a"), b = f.context("writer-b");

@@ -16,7 +16,7 @@
 
 import { truncateText } from "./goal-display.ts";
 import { t } from "./i18n/index.ts";
-import type { GoalLedgerEvent } from "./goal-ledger.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
 
 export type GoalActivityKind = "goal" | "task" | "verification" | "audit" | "archive";
 

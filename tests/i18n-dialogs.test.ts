@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
 import { registerLocale, setLocale } from "../extensions/i18n/index.ts";
 import { proposalDecisionFromQuestionnaireResult, showProposalDialog } from "../extensions/goal-questionnaire.ts";
-import { runQuestionnaireWithBasicDialogs } from "../extensions/questionnaire/basic-dialogs.ts";
+import { runQuestionnaireWithBasicDialogs } from "../extensions/questionnaire/basic-open.ts";
 
 afterEach(() => setLocale("en"));
 

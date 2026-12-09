@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { buildGoalTaskDetailBlock } from "../extensions/goal-format.ts";
+import { buildGoalTaskDetailBlock } from "../extensions/goal-detail.ts";
 import { deriveTasksFromObjective } from "../extensions/goal-task-derive.ts";
 import { createGoalCore } from "../extensions/goal-state.ts";
 import { createGoal } from "../extensions/goal-record.ts";

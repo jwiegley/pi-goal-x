@@ -43,6 +43,6 @@ export interface InterruptionHost {
 	};
 	clearActiveAccounting(): void;
 	clearContinuationState(resetNetworkErrorBackoff?: boolean): void;
-	pauseActiveGoal(ctx: ExtensionContext): void;
+	pauseActiveGoal(ctx: ExtensionContext): boolean;
 	updateUI(ctx: ExtensionContext): void;
 }

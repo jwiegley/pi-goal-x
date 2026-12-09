@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
 import type { runGoalCompletionAuditor } from "./goal-auditor.ts";
 import { commandProblems, registerCommandRoots, type GoalCommandId } from "./goal-command-table.ts";
 import {
@@ -91,7 +91,9 @@ export default function goalExtension(
 	}
 
 	// The engine's own renderers, once it is loaded. Anything to show was written by it.
-	pi.registerMessageRenderer(GOAL_EVENT_ENTRY, (message, options, theme) => lateRender.goalEvent?.(message as never, options as never, theme as never) as never);
+	const goalRenderer: MessageRenderer = (message, options, theme) => lateRender.goalEvent?.(message as never, options as never, theme as never) as never;
+	// Child resource loaders use this marker to exclude this extension, not unrelated project hooks.
+	pi.registerMessageRenderer(GOAL_EVENT_ENTRY, Object.assign(goalRenderer, {[Symbol.for("pi-goal-x.owner-renderer")]: true}));
 	pi.registerMessageRenderer(GOAL_AUDIT_ENTRY, (message, options, theme) => lateRender.goalAuditEvent?.(message as never, options as never, theme as never) as never);
 
 	const problems = commandProblems(startupCommands);

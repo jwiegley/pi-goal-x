@@ -1,8 +1,8 @@
-import { goalDialogControls } from "./goal-dialog-controls.ts";
+import { runQuestionnaireWithBasicDialogs } from "./questionnaire/basic-open.ts";
+import { goalDialogControls, pendingDialog } from "./goal-dialog-controls.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Editor, type EditorTheme } from "@earendil-works/pi-tui";
 import { computeDialogLineLimit } from "./goal-dialog-fit.ts";
-import { runQuestionnaireWithBasicDialogs } from "./questionnaire/basic-dialogs.ts";
 import { createQuestionnaireKeys } from "./questionnaire/keys.ts";
 import { createRenderLayout, renderQuestionnaire } from "./questionnaire/render.ts";
 import { createQuestionnaireState, editorTextFor, enterQuestion, orderedAnswers } from "./questionnaire/state.ts";
@@ -71,12 +71,13 @@ export function proposalDialogFailureMessage(error: unknown): string {
  * the internal draft-confirm prompt. This keeps pi-goal self-contained and
  * avoids depending on external question/questionnaire packages.
  */
-export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: GoalQuestionnaireQuestion[], auditorToggleInit?: { defaultEnabled: boolean }): Promise<GoalQuestionnaireResult> {
-	if (!ctx.hasUI) {
+export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: GoalQuestionnaireQuestion[], auditorToggleInit?: { defaultEnabled: boolean }, signal?: AbortSignal): Promise<GoalQuestionnaireResult> {
+	if (!ctx.hasUI || signal?.aborted) {
 		return { questions: [], answers: [], cancelled: true };
 	}
 
 	const questions = normalizeQuestionnaireQuestions(rawQuestions);
+	const showBasicDialogs = () => runQuestionnaireWithBasicDialogs(ctx, questions, auditorToggleInit, signal);
 	// `mode` is not a capability signal: pi-web runs in "rpc" mode and still renders
 	// TUI components (headless TUI + line capture + key forwarding), so the rich
 	// single-dialog questionnaire works there. The host itself decides — the factory
@@ -84,13 +85,13 @@ export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: 
 	// surface, and that path already falls back to one dialog per question (rpc mode
 	// additionally degrades on a thrown error — see the `showRichDialog()` call below).
 	if (typeof ctx.ui.custom !== "function") {
-		return runQuestionnaireWithBasicDialogs(ctx, questions, auditorToggleInit);
+		return showBasicDialogs();
 	}
 
 	const controls = goalDialogControls(typeof ctx.cwd === "string" ? ctx.cwd : process.cwd());
-	const showRichDialog = async () => await ctx.ui.custom<GoalQuestionnaireResult | undefined>((tui, theme, _kb, done) => {
+	const showRichDialog = () => pendingDialog(signal, undefined, () => ctx.ui.custom<GoalQuestionnaireResult | undefined>((tui, theme, _kb, done) => {
 		// Some web hosts invoke the factory with a render callback in place of a TUI.
-		if (!tui || typeof tui.getShowHardwareCursor !== "function" || typeof tui.setShowHardwareCursor !== "function" || typeof tui.requestRender !== "function") {
+		if (signal?.aborted || !tui || typeof tui.getShowHardwareCursor !== "function" || typeof tui.setShowHardwareCursor !== "function" || typeof tui.requestRender !== "function") {
 			done(undefined);
 			return { render: () => [], invalidate: () => {} };
 		}
@@ -142,7 +143,12 @@ export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: 
 			tui.requestRender();
 		}
 
+		let settled = false;
+		const abort = () => submit(true);
 		function submit(cancelled: boolean) {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", abort);
 			// Restore hardware cursor now that the dialog is closing
 			tui.setShowHardwareCursor(wasHardwareCursorShown);
 			// Resume pi's working spinner (the agent run is still active until agent_end).
@@ -187,7 +193,10 @@ export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: 
 			return cachedLines;
 		}
 
+		if (signal?.aborted) abort();
+		else signal?.addEventListener("abort", abort, { once: true });
 		return {
+			dispose: () => signal?.removeEventListener("abort", abort),
 			render,
 			invalidate: () => { cachedLines = undefined; },
 			handleInput: keys.handleInput,
@@ -201,7 +210,7 @@ export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: 
 				tui.setShowHardwareCursor(v && state.inputMode);
 			},
 		};
-	});
+	}));
 	// RPC hosts historically never reached this path (the mode check sent them
 	// straight to the per-question dialogs), so keep their safety net: a host that
 	// advertises `custom` yet throws while building or rendering the component
@@ -218,8 +227,9 @@ export async function runGoalQuestionnaire(ctx: ExtensionContext, rawQuestions: 
 			return undefined;
 		})
 		: await showRichDialog();
+	if (signal?.aborted) return { questions, answers: [], cancelled: true };
 	if (result !== undefined) return result;
-	return runQuestionnaireWithBasicDialogs(ctx, questions, auditorToggleInit);
+	return showBasicDialogs();
 }
 
 /**
@@ -231,6 +241,7 @@ export async function showProposalDialog(
 	confirmationText: string,
 	focus: GoalDraftingFocus,
 	defaultAuditorEnabled?: boolean,
+	signal?: AbortSignal,
 ): Promise<{ decision: ProposalDecision; auditorEnabled: boolean; unavailable: boolean }> {
 	const headerTitle = focus === "sisyphus" ? t("Confirm Sisyphus Goal Draft") : t("Confirm Goal Draft");
 	const englishOptions = ["Confirm — create this goal now", "Continue chatting — keep refining", "Cancel — discard this draft"];
@@ -242,7 +253,7 @@ export async function showProposalDialog(
 		options,
 		recommended: 0,
 		allowCustom: false,
-	}], defaultAuditorEnabled !== undefined ? { defaultEnabled: defaultAuditorEnabled } : undefined);
+	}], defaultAuditorEnabled !== undefined ? { defaultEnabled: defaultAuditorEnabled } : undefined, signal);
 	const decision = proposalDecisionFromQuestionnaireResult({
 		cancelled: result.cancelled,
 		// Decide on the English option text, whatever language the dialog showed.

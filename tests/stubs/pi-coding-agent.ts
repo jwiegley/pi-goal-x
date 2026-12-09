@@ -33,11 +33,20 @@ export class DefaultResourceLoader {
 	async reload(): Promise<void> {
 		this.reloaded = true;
 	}
+	getExtensions() {
+		return {extensions: [], errors: [], runtime: createExtensionRuntime()};
+	}
 	getSystemPrompt(): string | undefined {
 		return this.options.systemPrompt as string | undefined;
 	}
 }
 
-export async function createAgentSession(): Promise<never> {
-	throw new Error("Real agent sessions are disabled in bundled tests; inject a session fixture.");
+export const fixtureSessions = {
+	async create(): Promise<unknown> {
+		throw new Error("Real agent sessions are disabled in bundled tests; inject a session fixture.");
+	},
+};
+
+export async function createAgentSession(): Promise<unknown> {
+	return fixtureSessions.create();
 }

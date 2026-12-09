@@ -57,9 +57,16 @@ export function createGoalEngine(
 	// The drafting tools stay in: a proposal shows its call before it runs.
 	registerDraftingTools(core);
 	let toolsReady: Promise<void> | undefined;
-	const loadTools = () => toolsReady ??= Promise.all([import("./goal-core-tools.ts"), import("./goal-task-tools.ts"), import("./goal-completion.ts")])
-		.then(([{ registerCoreTools }, { registerTaskTools }, { runGoalCompletionFlow }]) => {
-			registerCoreTools(core, { runGoalCompletionFlow });
+	const loadTools = () => toolsReady ??= Promise.all([import("./goal-core-tools.ts"), import("./goal-task-tools.ts")])
+		.then(([{ registerCoreTools }, { registerTaskTools }]) => {
+			registerCoreTools(core, { runGoalCompletionFlow: async (owner, ctx, summary, signal) => {
+				const initialGoal = owner.state.goal;
+				const incarnation = initialGoal && {id: initialGoal.id, createdAt: initialGoal.createdAt};
+				const token = owner.state.focusToken(initialGoal?.id ?? "");
+				const {runGoalCompletionFlow} = await import("./goal-completion.ts");
+				if (initialGoal ? !owner.state.isTokenCurrent(token) : owner.state.goal !== null || owner.state.focusToken("").revision !== token.revision) return owner.state.cancelledResult("Goal completion", token);
+				return runGoalCompletionFlow(owner, ctx, summary, incarnation, signal);
+			} });
 			registerTaskTools(core);
 		});
 

@@ -1,5 +1,5 @@
 import type { GoalRecord } from "./goal-record.ts";
-import type { GoalLedgerEvent } from "./goal-ledger.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { goalStorageContext, goalStorageRoot } from "./storage/goal-root.ts";
 import type { GoalServiceContext } from "./goal-service-types.ts";
 

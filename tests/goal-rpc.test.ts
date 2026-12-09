@@ -11,7 +11,9 @@ import test from "node:test";
 import { createExtensionHarness } from "./support/extension-harness.ts";
 import { GOAL_RPC_REPLY_PREFIX, GOAL_RPC_REQUEST } from "../extensions/goal-startup.ts";
 import type { GoalRpcReply, GoalRpcSnapshot } from "../extensions/goal-rpc.ts";
-
+import {acquireGoalLock} from "../extensions/storage/goal-lock.ts";
+import {parseGoalFile, writeActiveGoalFile} from "../extensions/storage/goal-files.ts";
+import {readGoalLedger} from "../extensions/goal-ledger.ts";
 type Handler = (value: unknown) => void;
 
 function eventBus() {
@@ -123,6 +125,89 @@ test("the auditor is set to the state asked for, not toggled", async (t) => {
 		assert.equal((await h.action(name)).ok, true);
 		assert.equal((await h.snapshot()).auditor.mode, mode, name);
 	}
+});
+
+for (const enabled of [false, true]) test(`concurrent auditor setters commit once (enabled: ${enabled})`, async t => {
+	const h = await start();
+	t.after(h.cleanup);
+	if (enabled) assert.equal((await h.action("auditor.off")).ok, true);
+	const service = h.core.goalService, apply = service.applyImmediate.bind(service);
+	const file = path.join(h.ctx.cwd, h.core.state.goal!.activePath!);
+	const events = () => readGoalLedger(h.ctx).events.filter(e => e.type === "auditor_toggled");
+	const before = events().length;
+	let winningRevision: number | undefined;
+	t.mock.method(service, "applyImmediate", (...args: Parameters<typeof apply>) => {
+		// Another setter wins after the outer caller's preflight, before its locked read.
+		t.mock.restoreAll();
+		assert.equal(h.core.lifecycle.toggleAuditor(h.ctx, enabled), true);
+		winningRevision = parseGoalFile(file)?.revision;
+		return apply(...args);
+	});
+	assert.equal((await h.action(enabled ? "auditor.on" : "auditor.off")).ok, true);
+	assert.notEqual(winningRevision, undefined);
+	assert.deepEqual(events().slice(before).map(e => e.enabled), [enabled]);
+	assert.equal(parseGoalFile(file)?.revision, winningRevision, "losing setter must not rewrite goal");
+});
+test("auditor.on respects an external enable while usage is pending", async (t) => {
+	const h = await start();
+	t.after(h.cleanup);
+	assert.equal((await h.action("auditor.off")).ok, true);
+	const goal = h.core.state.goal!;
+	const file = path.join(h.ctx.cwd, goal.activePath!);
+	const lock = acquireGoalLock(h.ctx, goal.id);
+	try {
+		assert.equal(h.core.progress.chargeTokens(h.ctx, 17).persisted, false);
+		assert.equal((await h.action("auditor.on")).ok, false);
+	} finally {lock.release();}
+	writeActiveGoalFile(h.ctx, {...goal, skipAuditor: undefined, revision: (goal.revision ?? 0) + 1});
+	const events = () => readGoalLedger(h.ctx).events.filter(e => e.type === "auditor_toggled");
+	const before = events().length;
+	assert.equal((await h.action("auditor.on")).ok, true);
+	assert.notEqual(parseGoalFile(file)?.skipAuditor, true);
+	assert.equal(parseGoalFile(file)?.usage.tokensUsed, 17);
+	assert.equal(events().length, before, "already-enabled goal requires no toggle");
+	assert.equal((await h.action("auditor.off")).ok, true);
+	assert.equal(parseGoalFile(file)?.skipAuditor, true);
+	assert.equal(events().at(-1)?.enabled, false);
+});
+for (const action of ["pause", "auditor.off"] as const) test(`rejected ${action} cannot commit at turn end`, async (t) => {
+	const h = await start();
+	t.after(h.cleanup);
+	const goal = h.core.state.goal!;
+	const file = path.join(h.ctx.cwd, goal.activePath!);
+	const service = h.core.goalService;
+	service.beginTurn(h.ctx, goal.id);
+	h.core.progress.chargeTokens(h.ctx, 17);
+	const lock = acquireGoalLock(h.ctx, goal.id);
+	try {
+		assert.equal((await h.action(action)).error?.code, "rejected");
+		assert.equal(h.core.state.goal?.status, "active");
+		assert.notEqual(h.core.state.goal?.skipAuditor, true);
+	} finally {lock.release();}
+	service.endTurn(h.ctx);
+	const saved = parseGoalFile(file);
+	assert.equal(saved?.status, "active");
+	assert.notEqual(saved?.skipAuditor, true);
+	assert.equal(saved?.usage.tokensUsed, 17);
+	const kind = action === "pause" ? "goal_paused" : "auditor_toggled";
+	const count = () => readGoalLedger(h.ctx).events.filter(e => e.type === kind).length;
+	assert.equal(count(), 0);
+	assert.equal((await h.action(action)).ok, true);
+	assert.equal(count(), 1);
+	if (action === "pause") assert.equal(parseGoalFile(file)?.status, "paused");
+	else assert.equal(parseGoalFile(file)?.skipAuditor, true);
+});
+
+test("RPC pause rejects a replaced focused incarnation", async (t) => {
+	const h = await start();
+	t.after(h.cleanup);
+	const original = h.core.state.goal!;
+	const file = path.join(h.ctx.cwd, original.activePath!);
+	writeActiveGoalFile(h.ctx, {...original, createdAt: "2030-01-01T00:00:00.000Z", objective: "Different incarnation"});
+	const before = parseGoalFile(file);
+	assert.equal((await h.action("pause")).error?.code, "rejected");
+	assert.deepEqual(parseGoalFile(file), before);
+	assert.equal(readGoalLedger(h.ctx).events.filter(e => e.type === "goal_paused").length, 0);
 });
 
 test("task.complete applies the update_goal_task rules", async (t) => {

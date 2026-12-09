@@ -3,13 +3,13 @@
  * merging live in goal-task-tree.ts.
  */
 
+import { enterToolModal, type ToolModalAccess } from "./goal-dialog-controls.ts";
 import { defineTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import type { GoalTaskUpdateSpec } from "./goal-service.ts";
 import type {
 	GoalDiskSync,
 	GoalFocusedGoalAccess,
-	GoalModalAccess,
 	GoalOperationGuard,
 	GoalTurnStopMarker,
 	GoalUiRefresh,
@@ -21,7 +21,7 @@ import type {
 type TaskToolsCore = HostSlice<"registerTool"> &
 	GoalFocusedGoalAccess &
 	GoalOperationGuard &
-	GoalModalAccess &
+	ToolModalAccess &
 	GoalUiRefresh &
 	GoalDiskSync &
 	GoalTurnStopMarker &
@@ -88,7 +88,7 @@ export function registerTaskTools(core: TaskToolsCore): void {
 	// ── set_goal_tasks: flat parent-linked structural task-tree tool ───────────
 	pi.registerTool(defineTool({
 		...SET_GOAL_TASKS_TOOL,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: goalDetails(core.state.goal) });
 			core.reconcileFocusedGoalFromDisk(ctx);
 			if (!core.state.goal) return reply("No goal is set; set_goal_tasks requires a focused active or paused goal.");
@@ -109,19 +109,22 @@ export function registerTaskTools(core: TaskToolsCore): void {
 			const gateLabel = blockCompletion ? " (blockCompletion enabled)" : "";
 			const proposalText = [`Proposed task list${gateLabel}:`, "", ...taskLines].join("\n");
 			const taskListFocus = core.state.focusToken(core.state.goal.id);
+			const displayedCreatedAt = core.state.goal.createdAt;
 			// Task-only confirmation: the complete result is the user's decision.
 			// No auditor toggle and no goal-state mutation happen here.
-			core.state.enterModal();
+			const modal = enterToolModal(core, signal);
+			signal = modal.signal;
 			let dialogResult: TaskConfirmationResult;
 			try {
-				dialogResult = await showTaskConfirmation(ctx, proposalText);
+				dialogResult = await showTaskConfirmation(ctx, proposalText, signal);
 			} finally {
-				core.state.exitModal();
+				modal.release();
 			}
 			if (!core.state.isTokenCurrent(taskListFocus)) {
 				return core.state.cancelledResult("Task list proposal", taskListFocus);
 			}
-			if (dialogResult.decision !== "confirm") return reply("Task list kept unchanged.");
+			if (signal?.aborted || dialogResult.decision !== "confirm") return reply("Task list kept unchanged.");
+			if (core.state.goal?.createdAt !== displayedCreatedAt) return reply("Task list not applied: the goal was replaced during confirmation.");
 			const applyResult = core.goalService.apply(ctx, {
 				reconcile: false,
 				focusToken: taskListFocus,

@@ -17,6 +17,7 @@ import { appendGoalEvent } from "../extensions/goal-ledger.ts";
  */
 
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -355,12 +356,45 @@ test("update_goal(blocked) records a distinct agent-blocked state from active", 
 	}
 });
 
-test("update_goal(blocked) re-arms durable actionable Oracle advice after a restart", async () => {
+// Historical no-task fixture: independent of the production fingerprint helper.
+function baseFingerprint(goal: ReturnType<typeof makeFixture>["goal"], reason: string) {
+	const hash = (s: string, n: number) => createHash("sha256").update(s).digest("hex").slice(0, n);
+	return hash(JSON.stringify({
+		goalId: goal.id, objectiveHash: hash(goal.objective, 16), verificationContractHash: hash("", 16),
+		taskStateHash: hash("", 16), normalizedReason: reason.toLowerCase(),
+	}), 24);
+}
+
+for (const successor of [false, true]) test(`pre-upgrade Oracle failure cap belongs to the original goal (successor: ${successor})`, async () => {
+	const f = makeFixture();
+	try {
+		const {id: goalId, objective, sisyphus, autoContinue, createdAt: at} = f.goal;
+		const reason = "Blocked", fingerprint = baseFingerprint(f.goal, reason);
+		const creation = {type: "goal_created" as const, goalId, objective, sisyphus, autoContinue, at};
+		appendGoalEvent(f, creation);
+		appendGoalEvent(f, {type: "oracle_failed", goalId, fingerprint, attempt: 1, errorCode: "provider", message: "old failure", at});
+		if (successor) {
+			const createdAt = new Date(Date.parse(at) + 1000).toISOString();
+			writeActiveGoalFile(f, {...f.goal, createdAt, updatedAt: createdAt});
+			appendGoalEvent(f, {...creation, at: createdAt});
+		}
+		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({oracle: {enabled: true, maxFailedAttemptsPerBlocker: 1}}));
+		const h = createHarness({cwd: f.cwd, sessionEntries: f.sessionEntries});
+		await start(h);
+		await (h.tools.get("update_goal")!.execute as any)("blocked", {status: "blocked", reason}, undefined, undefined, h.ctx);
+		const events = ledgerEvents(f.cwd);
+		assert.equal(events.filter(e => e.type === "oracle_started").length, successor ? 1 : 0);
+		assert.equal(events.some(e => e.type === "oracle_failed" && String(e.message).includes("failure limit reached")), !successor);
+	} finally { f.cleanup(); }
+});
+for (const format of ["current", "base"] as const) test(`update_goal(blocked) re-arms durable actionable Oracle advice after a restart (${format})`, async () => {
 	const f = makeFixture();
 	try {
 		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ oracle: { enabled: true, maxFailedAttemptsPerBlocker: 2 } }));
 		const reason = "The same durable blocker recurred";
-		const fingerprint = buildBlockerFingerprint(f.goal, reason);
+		const fingerprint = format === "current" ? buildBlockerFingerprint(f.goal, reason) : baseFingerprint(f.goal, reason);
+		appendGoalEvent({ cwd: f.cwd }, {type: "goal_created", goalId: f.goal.id, objective: f.goal.objective,
+			sisyphus: f.goal.sisyphus, autoContinue: f.goal.autoContinue, at: f.goal.createdAt});
 		appendGoalEvent({ cwd: f.cwd }, {
 			type: "oracle_result",
 			goalId: f.goal.id,
@@ -371,16 +405,19 @@ test("update_goal(blocked) re-arms durable actionable Oracle advice after a rest
 			at: "2026-08-04T09:00:00.000Z",
 		});
 		// A new process starts without the in-memory follow-up marker.
-		consumeOracleFollowupMarker(f.goal.id);
+		consumeOracleFollowupMarker(f, f.goal);
 		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries });
 		await start(h);
 		const update = h.tools.get("update_goal")!;
 		const refused = await (update.execute as any)("update-oracle-1", { status: "blocked", reason }, undefined, undefined, h.ctx);
 		assert.equal(refused.terminate, false, "the first block after a restart is refused");
 		assert.ok((refused.content?.[0]?.text ?? "").includes("NOT marked blocked"));
-		assert.equal(hasPendingOracleAdviceForFocusedGoal(f.goal.id), true, "the durable advice is re-armed");
+		assert.equal(hasPendingOracleAdviceForFocusedGoal(f, f.goal), true, "the durable advice is re-armed");
+		await h.handlers.get("before_agent_start")?.({prompt: "Try recommended step"}, h.ctx);
+		await h.handlers.get("agent_start")?.({}, h.ctx); await h.handlers.get("turn_start")?.({}, h.ctx);
 		await h.handlers.get("tool_call")?.({ toolName: "bash", input: { command: "npm test" } }, h.ctx);
-		assert.equal(hasPendingOracleAdviceForFocusedGoal(f.goal.id), false, "meaningful work consumes the marker");
+		await h.handlers.get("turn_end")?.({message: {role: "assistant", stopReason: "stop"}}, h.ctx);
+		assert.equal(hasPendingOracleAdviceForFocusedGoal(f, f.goal), false, "meaningful work consumes the marker");
 		assert.deepEqual(
 			ledgerEvents(f.cwd).filter((e) => e.type === "oracle_followup_attempted").map((e) => e.adviceId),
 			["durable-advice"],
@@ -391,7 +428,7 @@ test("update_goal(blocked) re-arms durable actionable Oracle advice after a rest
 		const active = activeGoalFiles(f.cwd);
 		assert.equal(parseGoalFile(path.join(f.cwd, ".pi", "goals", active[0]!))?.status, "blocked");
 	} finally {
-		consumeOracleFollowupMarker(f.goal.id);
+		consumeOracleFollowupMarker(f, f.goal);
 		f.cleanup();
 	}
 });
@@ -606,7 +643,10 @@ test("aborted audit: Escape complete_without_audit commits with audit_skipped(us
 			sessionEntries: f.sessionEntries,
 			hasUI: true,
 			uiCustom: async () => { escapeDialogShown = true; return "complete_without_audit"; },
-			runCompletionAuditor: async () => ({ approved: false, disapproved: false, output: "Auditor aborted.", error: "Auditor aborted." }),
+			runCompletionAuditor: async () => {
+				h.terminalInput("\x1b");
+				return { approved: false, disapproved: false, output: "Auditor aborted.", error: "Auditor aborted." };
+			},
 		});
 		await start(h);
 		const update = h.tools.get("update_goal")!;

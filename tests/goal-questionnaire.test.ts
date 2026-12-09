@@ -95,7 +95,8 @@ function renderGoalQuestionDialog(args: { rows: number; baseFrameLines: number }
 	});
 	const theme = createMockTheme();
 	const component = record.factory(augmented, theme, {}, () => {});
-	return (component as { render(w: number): string[] }).render(width);
+	assert.ok(!(component instanceof Promise), "dialog must construct synchronously");
+	return [...component.render(width)];
 }
 
 test("regression: agent question stays readable when the goal panel leaves little room (rows=24, baseFrame=19)", () => {
@@ -179,7 +180,8 @@ function renderProposalDialog(args: { rows: number; baseFrameLines: number }, wi
 	});
 	const theme = createMockTheme();
 	const component = record.factory(augmented, theme, {}, () => {});
-	return (component as { render(w: number): string[] }).render(width);
+	assert.ok(!(component instanceof Promise), "dialog must construct synchronously");
+	return [...component.render(width)];
 }
 
 test("regression: the goal confirmation dialog presents the tasks and the auditor toggle (rows=24, baseFrame=19)", () => {

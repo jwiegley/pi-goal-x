@@ -1,3 +1,4 @@
+import {isOwnedPoolWriter, readPoolGeneration, withPoolMutation} from "./goal-pool-generation.ts";
 /**
  * Reading and writing goal files, and the caches in front of them.
  *
@@ -28,26 +29,49 @@ import {
 	archivedPathForGoal,
 	isActiveGoalFileName,
 	isSafeActivePath,
+	isSafeArchivedPath,
 	resolveGoalPath,
 	sanitizeGoalPaths,
 	type GoalFileContext,
 } from "./goal-paths.ts";
 import {
 	poolFromSnapshot,
+	snapshotMatchesDirSync,
+	snapshotMatchesDirAsync,
 	readPoolSnapshotAsync,
 	readPoolSnapshotSync,
 	legacyPath as poolSnapshotLegacyPath,
-	updatePoolSnapshotSync,
 	writePoolSnapshotAsync,
 	writePoolSnapshotSync,
 	writePoolSnapshotSyncChecked,
 } from "./goal-pool-snapshot.ts";
 import { ensureGoalStorageDirectory, goalPoolSnapshotPath, goalStoragePath, isExternalGoalStorage } from "./goal-root.ts";
-import { normalizeRelPath, nowIso, type GoalRecord } from "../goal-record.ts";
+import { nowIso, safeIdPart, type GoalRecord } from "../goal-record.ts";
 
 // The rest of the code imports these names from here.
 export { ARCHIVED_GOALS_DIR, GOALS_DIR, activePathForGoal, archivedPathForGoal, resolveGoalPath, sanitizeGoalPaths, serializeGoalFile };
 export type { GoalFileContext };
+export const RECOVERY_LEDGER_PENDING_DIR = ".pi/goals/.recovery-ledger-pending";
+
+export function pendingLedgerFileName(goalId: string): string {
+	return `${createHash("sha256").update(goalId).digest("hex")}.json`;
+}
+
+/** Call under the owner's lock: recovery still needs the original archive bytes. */
+export function hasPendingArchiveRecovery(ctx: GoalFileContext, goalId: string, createdAt: string): boolean {
+	const dir = goalStoragePath(ctx, RECOVERY_LEDGER_PENDING_DIR);
+	const entry = statIfPresent(dir);
+	if (!entry) return false;
+	if (!entry.isDirectory()) throw new Error("Unsafe recovery marker directory.");
+	const file = path.join(dir, pendingLedgerFileName(goalId));
+	if (!statIfPresent(file)) return false;
+	const marker: unknown = JSON.parse(readRegularFile(ctx.cwd, file, 64 * 1024).bytes.toString("utf8"));
+	if (!marker || typeof marker !== "object" || Array.isArray(marker)) throw new Error("Malformed recovery marker.");
+	const owner = marker as {goalId?: unknown; createdAt?: unknown};
+	if (owner.goalId !== goalId || (owner.createdAt !== undefined && typeof owner.createdAt !== "string")) throw new Error("Malformed recovery marker owner.");
+	// Older markers without an identity remain conservatively blocking.
+	return owner.createdAt === undefined || owner.createdAt === createdAt;
+}
 export const MAX_CHECKED_GOAL_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_CHECKED_POOL_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 
@@ -74,9 +98,14 @@ interface GoalFileParseCacheEntry {
 	mtimeMs: number;
 	size: number;
 	parsed: GoalRecord | null;
+	identity?: RegularFileIdentity;
 }
 
 const goalFileParseCache = new Map<string, GoalFileParseCacheEntry>();
+const legacyFileReceipt = Symbol("legacy file receipt");
+export function legacyReceipt(goal: GoalRecord): string | undefined {
+	return (goal as GoalRecord & {[legacyFileReceipt]?: string})[legacyFileReceipt];
+}
 
 /** Directory listing cache (names only): keyed by (absolute path, dir mtime). */
 interface GoalDirListingCacheEntry {
@@ -87,8 +116,7 @@ interface GoalDirListingCacheEntry {
 const goalDirListingCache = new Map<string, GoalDirListingCacheEntry>();
 
 /**
- * Zero-op pool cache (NAF 2026-08-06): the fully scanned active pool per
- * goals dir, served without any stat. Every extension write (atomic write,
+ * Zero-op pool cache: the fully scanned active pool per goals dir. Every extension write (atomic write,
  * unlink, archive) drops it, so extension-made changes are always seen.
  * Edits made outside the extension go stale mid-session (see the naf spec).
  * The persist path re-reads the goal file under the lock, so cross-process
@@ -122,15 +150,21 @@ function statIfPresent(filePath: string): fs.Stats | undefined {
 	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export function atomicWriteGoalFile(ctx: GoalFileContext, rootRel: string, relPath: string, content: string, options: { replace?: boolean } = {}): void {
-	ensureDirectory(ctx, rootRel);
+export function atomicWriteGoalFile(ctx: GoalFileContext, rootRel: string, relPath: string, content: string, options: { replace?: boolean; goalId?: string } = {}): void {
+	const bytes = Buffer.from(content, "utf8");
+	if (bytes.length > MAX_CHECKED_GOAL_FILE_BYTES) throw new Error("Goal file exceeds the checked read size limit.");
+	// A scoped goal lock already required this root to exist. The atomic writer
+	// still validates ancestors; if it disappeared, fail rather than recreate it.
+	if (rootRel !== GOALS_DIR || !isOwnedPoolWriter(ctx, options.goalId)) ensureDirectory(ctx, rootRel);
 	const filePath = resolveGoalPath(ctx, rootRel, relPath);
-	atomicWriteRegularFile(ctx.cwd, filePath, Buffer.from(content, "utf8"), options);
+	if (rootRel === GOALS_DIR) withPoolMutation(ctx, () => atomicWriteRegularFile(ctx.cwd, filePath, bytes, options), options.goalId);
+	else atomicWriteRegularFile(ctx.cwd, filePath, bytes, options);
 	invalidateGoalPathCaches(filePath);
 	invalidateGoalDirCache(goalStoragePath(ctx, rootRel));
 }
 
-export function safeUnlinkGoalFile(ctx: GoalFileContext, rootRel: string, relPath: string, goalId?: string): void {
+export function safeUnlinkGoalFile(ctx: GoalFileContext, rootRel: string, relPath: string, _goalId?: string): void {
+	return withPoolMutation(ctx, () => {
 	if (rootRel === GOALS_DIR && !isSafeActivePath(ctx, relPath)) {
 		throw new Error(`Refusing to unlink invalid active goal path: ${relPath}`);
 	}
@@ -141,14 +175,9 @@ export function safeUnlinkGoalFile(ctx: GoalFileContext, rootRel: string, relPat
 		fs.unlinkSync(filePath);
 		invalidateGoalPathCaches(filePath);
 		invalidateGoalDirCache(goalStoragePath(ctx, rootRel));
-		if (rootRel === GOALS_DIR) {
-			const root = goalStoragePath(ctx, GOALS_DIR);
-			const normalized = normalizeRelPath(relPath);
-			updatePoolSnapshotSync(ctx, root, (goals) => goals.filter((g) =>
-				(goalId === undefined || g.id !== goalId)
-				&& normalizeRelPath(g.activePath ?? "") !== normalized));
-		}
 	}
+
+	});
 }
 
 /**
@@ -156,10 +185,15 @@ export function safeUnlinkGoalFile(ctx: GoalFileContext, rootRel: string, relPat
  * is not even a JSON object is not cached; text that is valid but holds no
  * usable goal is cached as null, so it is not re-read until the file changes.
  */
-function parseAndCache(filePath: string, mtimeMs: number, size: number, content: string): GoalRecord | null {
-	const parsed = parseGoalFileContent(content);
+function parseAndCache(filePath: string, mtimeMs: number, size: number, content: string, file?: RegularFileIdentity & {bytes: Buffer}): GoalRecord | null {
+	const parsed = parseGoalFileContent(content, file && (goal => {
+		const receipt = createHash("sha256").update(JSON.stringify([filePath, file.dev, file.ino])).update(file.bytes).digest("hex");
+		const previous = goalFileParseCache.get(filePath)?.parsed;
+		if (previous && legacyReceipt(previous) === receipt) goal.createdAt = previous.createdAt;
+		Object.assign(goal, {[legacyFileReceipt]: receipt});
+	}));
 	if (parsed === undefined) return null;
-	goalFileParseCache.set(filePath, { mtimeMs, size, parsed });
+	goalFileParseCache.set(filePath, { mtimeMs, size, parsed, identity: file ? {dev: file.dev, ino: file.ino, size: file.size, mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs} : undefined });
 	return parsed;
 }
 
@@ -191,8 +225,7 @@ export function parseGoalFile(filePath: string): GoalRecord | null {
  * bytes through one checked descriptor, then refreshes the parse cache.
  */
 export function parseGoalFileChecked(ctx: GoalFileContext, filePath: string): GoalRecord | null {
-	const file = readRegularFile(ctx.cwd, filePath, MAX_CHECKED_GOAL_FILE_BYTES);
-	return parseAndCache(filePath, file.mtimeMs, file.size, file.bytes.toString("utf8"));
+	return readGoalFileSnapshotChecked(ctx, filePath).goal;
 }
 
 /** Bounded parse tied to the exact regular-file descriptor whose bytes it returns. */
@@ -201,7 +234,7 @@ export function readGoalFileSnapshotChecked(ctx: GoalFileContext, filePath: stri
 	return {
 		identity: file,
 		bytes: file.bytes,
-		goal: parseAndCache(filePath, file.mtimeMs, file.size, file.bytes.toString("utf8")),
+		goal: parseAndCache(filePath, file.mtimeMs, file.size, file.bytes.toString("utf8"), file),
 	};
 }
 
@@ -236,13 +269,7 @@ function discardArchivedPoolSnapshots(ctx: GoalFileContext, filePath: string): v
 export function writeActiveGoalFile(ctx: GoalFileContext, current: GoalRecord): GoalRecord {
 	const activePath = activePathForGoal(ctx, current);
 	const next = sanitizeGoalPaths(ctx, { ...current, activePath, updatedAt: nowIso() });
-	atomicWriteGoalFile(ctx, GOALS_DIR, activePath, serializeGoalFile(next));
-	// Keep the persisted pool snapshot current (read-modify-write, best-effort).
-	updatePoolSnapshotSync(ctx, goalStoragePath(ctx, GOALS_DIR), (goals) => {
-		const rest = goals.filter((g) => g.id !== next.id);
-		rest.push(next);
-		return rest;
-	});
+	atomicWriteGoalFile(ctx, GOALS_DIR, activePath, serializeGoalFile(next), {goalId: next.id});
 	return next;
 }
 
@@ -271,6 +298,7 @@ export function archiveGoalFile(
 	expectedSource?: GoalFileSnapshot,
 	onCleanupFailure: (error: unknown, quarantinePath: string) => void = () => {},
 ): GoalRecord {
+	return withPoolMutation(ctx, () => {
 	if (!isSafeActivePath(ctx, current.activePath)) {
 		throw new Error(`Cannot archive goal ${current.id}: active path is missing or unsafe.`);
 	}
@@ -353,9 +381,53 @@ export function archiveGoalFile(
 	}
 	discardArchivedPoolSnapshots(ctx, sourcePath);
 	return next;
+
+	});
+}
+
+/** Read a ledger archive hint only when its exact incarnation matches. */
+export function archivedUsageOwnerAtPath(ctx: GoalFileContext, owner: GoalRecord, rel: string | undefined): GoalRecord | null {
+		if (!isSafeArchivedPath(ctx, rel)) return null;
+		try {
+			const record = readGoalFileSnapshotChecked(ctx, resolveGoalPath(ctx, ARCHIVED_GOALS_DIR, rel)).goal;
+			return record?.id === owner.id && record.createdAt === owner.createdAt && !record.activePath && record.archivedPath === rel ? record : null;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		}
+}
+
+/** Caller holds the goal lock. Prefer verified ledger paths; scan only on a miss. */
+export function archivedUsageOwner(ctx: GoalFileContext, owner: GoalRecord, hints: (string | undefined)[]): GoalRecord | null {
+	for (const hint of new Set(hints)) {
+		const match = archivedUsageOwnerAtPath(ctx, owner, hint);
+		if (match) return match;
+	}
+	const dir = goalStoragePath(ctx, ARCHIVED_GOALS_DIR);
+	let entries: fs.Dirent[];
+	try {
+		assertSafeFileAncestors(ctx.cwd, path.join(dir, "entry"));
+		entries = fs.readdirSync(dir, {withFileTypes: true});
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+	// Only generated archive names can be rediscovered without a path hint.
+	// safeIdPart contains no regexp metacharacters outside a character class.
+	const plausible = new RegExp(`^goal_-?[0-9]+_${safeIdPart(owner.id)}(?:_(?:recovery_)?[0-9a-f]{16})?\\.md$`);
+	let found: GoalRecord | null = null;
+	for (const entry of entries) {
+		if (!entry.isFile() || !plausible.test(entry.name)) continue;
+		const match = archivedUsageOwnerAtPath(ctx, owner, `${ARCHIVED_GOALS_DIR}/${entry.name}`);
+		if (!match) continue;
+		if (found) throw new Error("Multiple archives match this goal incarnation; refusing to guess.");
+		found = match;
+	}
+	return found;
 }
 
 function restoreRecoveryClaim(ctx: GoalFileContext, claim: RecoveryGoalFileClaim): void {
+	return withPoolMutation(ctx, () => {
 	assertSafeFileAncestors(ctx.cwd, claim.sourcePath);
 	assertSafeFileAncestors(ctx.cwd, claim.backupPath);
 	try {
@@ -368,6 +440,8 @@ function restoreRecoveryClaim(ctx: GoalFileContext, claim: RecoveryGoalFileClaim
 	fs.linkSync(claim.backupPath, claim.sourcePath);
 	invalidateGoalPathCaches(claim.sourcePath);
 	invalidateGoalDirCache(goalStoragePath(ctx, GOALS_DIR));
+
+	});
 }
 
 /**
@@ -383,6 +457,7 @@ export function claimGoalFileForRecovery(
 	expected: GoalFileSnapshot,
 	backupPath: string,
 ): RecoveryGoalFileClaim {
+	return withPoolMutation(ctx, () => {
 	if (!isSafeActivePath(ctx, current.activePath)) {
 		throw new Error(`Cannot archive goal ${current.id}: active path is missing or unsafe.`);
 	}
@@ -414,6 +489,8 @@ export function claimGoalFileForRecovery(
 	invalidateGoalPathCaches(source);
 	invalidateGoalDirCache(goalStoragePath(ctx, GOALS_DIR));
 	return { sourcePath: source, backupPath, snapshot };
+
+	});
 }
 
 /**
@@ -429,6 +506,7 @@ export function archiveClaimedGoalFile(
 	archivedAt = nowIso(),
 	archivedPath = archivedPathForGoal(ctx, current),
 ): GoalRecord {
+	return withPoolMutation(ctx, () => {
 	const currentBackup = readGoalFileSnapshotChecked(ctx, claim.backupPath);
 	if (!sameGoalFileSnapshot(currentBackup, claim.snapshot)) {
 		throw new Error(`Recovery backup for ${current.id} changed before archival.`);
@@ -437,7 +515,8 @@ export function archiveClaimedGoalFile(
 	const archiveBytes = Buffer.from(serializeGoalFile(next), "utf8");
 	const assertNoSuccessor = (when: string): void => {
 		try {
-			fs.lstatSync(claim.sourcePath);
+			const successor = readGoalFileSnapshotChecked(ctx, claim.sourcePath).goal;
+			if (successor && successor.id === current.id && !legacyReceipt(successor) && successor.createdAt !== current.createdAt) return;
 			throw new Error(`A successor appeared at the active path for ${current.id} ${when}.`);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -463,6 +542,8 @@ export function archiveClaimedGoalFile(
 	}
 	discardArchivedPoolSnapshots(ctx, claim.sourcePath);
 	return next;
+
+	});
 }
 
 export function mergeGoalPromptFromDisk(ctx: GoalFileContext, current: GoalRecord): GoalRecord {
@@ -535,12 +616,23 @@ function scanActiveGoalFiles(ctx: GoalFileContext, root: string, options: { surf
 	}));
 }
 
-export function refreshActiveGoalPoolSnapshot(ctx: GoalFileContext): void {
+export function refreshActiveGoalPoolSnapshot(ctx: GoalFileContext): boolean {
 	const root = goalStoragePath(ctx, GOALS_DIR);
 	invalidateGoalPoolCache();
+	let generation = readPoolGeneration(ctx);
+	if (!generation) {
+		// An older pool may have no generation. Publish one through the same
+		// writer protocol; an outstanding marker still keeps reads fail-closed.
+		withPoolMutation(ctx, () => {});
+		generation = readPoolGeneration(ctx);
+	}
 	const pool = scanActiveGoalFiles(ctx, root, { surfaceIoErrors: true });
-	writePoolSnapshotSyncChecked(ctx, root, Array.from(pool.values()));
 	goalPoolCache.set(root, pool);
+	const goals = Array.from(pool.values());
+	const evidence = generation ? poolFileEvidence(ctx, goals) : null;
+	if (!generation || !evidence || generation !== readPoolGeneration(ctx)) return false;
+	writePoolSnapshotSyncChecked(ctx, root, goals, goals.some(goal => !!legacyReceipt(goal)), generation, evidence);
+	return true;
 }
 
 /**
@@ -563,15 +655,48 @@ async function scanActiveGoalFilesAsync(ctx: GoalFileContext, root: string): Pro
 		const abs = resolveGoalPath(ctx, GOALS_DIR, relPath);
 		try {
 			const file = await readRegularFileAsync(ctx.cwd, abs, MAX_CHECKED_GOAL_FILE_BYTES);
-			return poolEntry(ctx, parseAndCache(abs, file.mtimeMs, file.size, file.bytes.toString("utf8")), relPath);
+			return poolEntry(ctx, parseAndCache(abs, file.mtimeMs, file.size, file.bytes.toString("utf8"), file), relPath);
 		} catch {
 			return null;
 		}
 	})));
 }
 
+/** Descriptor identities bind cached records to the bytes read during a scan. */
+function poolFileEvidence(ctx: GoalFileContext, goals: readonly GoalRecord[]): Record<string, RegularFileIdentity> | null {
+	const files: Record<string, RegularFileIdentity> = {};
+	try {
+		for (const goal of goals) {
+			if (!isSafeActivePath(ctx, goal.activePath)) return null;
+			const file = resolveGoalPath(ctx, GOALS_DIR, goal.activePath);
+			const cached = goalFileParseCache.get(file);
+			const identity = cached?.identity;
+			if (!identity || !cached?.parsed || JSON.stringify(poolEntry(ctx, cached.parsed, goal.activePath)) !== JSON.stringify(goal)) return null;
+			assertSafeFileAncestors(ctx.cwd, file);
+			const now = fs.lstatSync(file);
+			if (!now.isFile() || now.isSymbolicLink() || now.dev !== identity.dev || now.ino !== identity.ino || now.size !== identity.size || now.mtimeMs !== identity.mtimeMs || now.ctimeMs !== identity.ctimeMs) return null;
+			files[goal.activePath] = identity;
+		}
+		return files;
+	} catch { return null; }
+}
+
+function snapshotFilesMatch(ctx: GoalFileContext, snapshot: {goals: GoalRecord[]; files: Record<string, RegularFileIdentity>}): boolean {
+	try {
+		return snapshot.goals.every(goal => {
+			if (!isSafeActivePath(ctx, goal.activePath)) return false;
+			const expected = snapshot.files[goal.activePath];
+			if (!expected) return false;
+			const file = resolveGoalPath(ctx, GOALS_DIR, goal.activePath);
+			assertSafeFileAncestors(ctx.cwd, file);
+			const now = fs.lstatSync(file);
+			return now.isFile() && !now.isSymbolicLink() && now.dev === expected.dev && now.ino === expected.ino && now.size === expected.size && now.mtimeMs === expected.mtimeMs && now.ctimeMs === expected.ctimeMs;
+		});
+	} catch { return false; }
+}
+
 /** Serve a cold snapshot only when the goals directory is unchanged. */
-function readPoolWithSnapshotSync(ctx: GoalFileContext, root: string): Map<string, GoalRecord> {
+function readPoolWithSnapshotSync(ctx: GoalFileContext, root: string, generation: string | null): Map<string, GoalRecord> {
 	let rootStat: fs.Stats | null = null;
 	try {
 		rootStat = fs.lstatSync(root);
@@ -579,17 +704,17 @@ function readPoolWithSnapshotSync(ctx: GoalFileContext, root: string): Map<strin
 		rootStat = null;
 	}
 	if (rootStat && !rootStat.isSymbolicLink()) {
-		const snapshot = readPoolSnapshotSync(ctx, root);
-		if (snapshot && snapshot.dirMtimeMs === rootStat.mtimeMs) {
+		const snapshot = generation ? readPoolSnapshotSync(ctx, root) : null;
+		if (snapshot && snapshot.generation === generation && snapshot.dirMtimeMs === rootStat.mtimeMs && snapshotMatchesDirSync(root, snapshot) && snapshotFilesMatch(ctx, snapshot) && generation === readPoolGeneration(ctx)) {
 			return poolFromSnapshot(snapshot);
 		}
 	}
 	const pool = scanActiveGoalFiles(ctx, root);
-	writePoolSnapshotSync(ctx, root, Array.from(pool.values()));
+	if (generation && generation === readPoolGeneration(ctx)) writePoolSnapshotSync(ctx, root, Array.from(pool.values()), Array.from(pool.values()).some(goal => !!legacyReceipt(goal)), generation, poolFileEvidence(ctx, Array.from(pool.values())) ?? {});
 	return pool;
 }
 
-async function readPoolWithSnapshotAsync(ctx: GoalFileContext, root: string): Promise<Map<string, GoalRecord>> {
+async function readPoolWithSnapshotAsync(ctx: GoalFileContext, root: string, generation: string | null): Promise<Map<string, GoalRecord>> {
 	let rootStat: fs.Stats | null = null;
 	try {
 		rootStat = await fs.promises.lstat(root);
@@ -597,13 +722,13 @@ async function readPoolWithSnapshotAsync(ctx: GoalFileContext, root: string): Pr
 		rootStat = null;
 	}
 	if (rootStat && !rootStat.isSymbolicLink()) {
-		const snapshot = await readPoolSnapshotAsync(ctx, root);
-		if (snapshot && snapshot.dirMtimeMs === rootStat.mtimeMs) {
+		const snapshot = generation ? await readPoolSnapshotAsync(ctx, root) : null;
+		if (snapshot && snapshot.generation === generation && snapshot.dirMtimeMs === rootStat.mtimeMs && await snapshotMatchesDirAsync(root, snapshot) && snapshotFilesMatch(ctx, snapshot) && generation === readPoolGeneration(ctx)) {
 			return poolFromSnapshot(snapshot);
 		}
 	}
 	const pool = await scanActiveGoalFilesAsync(ctx, root);
-	await writePoolSnapshotAsync(ctx, root, Array.from(pool.values()));
+	if (generation && generation === readPoolGeneration(ctx)) await writePoolSnapshotAsync(ctx, root, Array.from(pool.values()), Array.from(pool.values()).some(goal => !!legacyReceipt(goal)), generation, poolFileEvidence(ctx, Array.from(pool.values())) ?? {});
 	return pool;
 }
 
@@ -611,7 +736,7 @@ export function readActiveGoalPoolView(ctx: GoalFileContext): ReadonlyMap<string
 	const root = goalStoragePath(ctx, GOALS_DIR);
 	const cached = goalPoolCache.get(root);
 	if (cached) return cached;
-	const pool = readPoolWithSnapshotSync(ctx, root);
+	const pool = readPoolWithSnapshotSync(ctx, root, readPoolGeneration(ctx));
 	goalPoolCache.set(root, pool);
 	return pool;
 }
@@ -633,8 +758,9 @@ export function refreshActiveGoalPool(ctx: GoalFileContext): Map<string, GoalRec
 	for (const cachedPath of [...goalFileParseCache.keys()]) {
 		if (cachedPath === root || cachedPath.startsWith(root + path.sep)) goalFileParseCache.delete(cachedPath);
 	}
+	const generation = readPoolGeneration(ctx);
 	const pool = scanActiveGoalFiles(ctx, root);
-	writePoolSnapshotSync(ctx, root, Array.from(pool.values()));
+	if (generation && generation === readPoolGeneration(ctx)) writePoolSnapshotSync(ctx, root, Array.from(pool.values()), Array.from(pool.values()).some(goal => !!legacyReceipt(goal)), generation, poolFileEvidence(ctx, Array.from(pool.values())) ?? {});
 	goalPoolCache.set(root, pool);
 	return new Map(pool);
 }
@@ -648,7 +774,7 @@ export async function readActiveGoalPoolAsync(ctx: GoalFileContext): Promise<Map
 	const root = goalStoragePath(ctx, GOALS_DIR);
 	const cachedPool = goalPoolCache.get(root);
 	if (cachedPool) return new Map(cachedPool);
-	const pool = await readPoolWithSnapshotAsync(ctx, root);
+	const pool = await readPoolWithSnapshotAsync(ctx, root, readPoolGeneration(ctx));
 	goalPoolCache.set(root, pool);
 	return new Map(pool);
 }

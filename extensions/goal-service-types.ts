@@ -1,5 +1,5 @@
 import type { GoalFocusReason, GoalRecord, GoalTask } from "./goal-record.ts";
-import type { GoalLedgerEvent } from "./goal-ledger.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
 import type { GoalFileContext } from "./storage/goal-files.ts";
 
 export interface GoalDiagnostic {
@@ -35,6 +35,10 @@ export interface GoalServiceRef {
 	onFocusedGoalLost(lostGoalId: string | null, ctx: GoalServiceContext): void;
 	/** A reconciled goal is now focused; clear continuation/accounting as its status requires. */
 	onReconciled(goal: GoalRecord): void;
+	/** The locked turn merge, rather than the speculative turn, exhausted the focused goal's budget. */
+	onBufferedBudgetLimit?(): void;
+	/** A pending external charge was persisted on retry for the current goal. */
+	onExternalUsageRecovered?(goal: GoalRecord, ctx: GoalServiceContext): void;
 	/** The session focus changed; clear continuation/accounting/nudge state. */
 	onFocusChanged(from: string | null, to: string | null): void;
 	/** Observable diagnostic sink for non-fatal failures (ledger appends). */
@@ -50,6 +54,12 @@ export interface GoalMutationSpec {
 	reconcile?: boolean;
 	/** Merge the authoritative objective body from disk before mutating. */
 	refreshFromDisk?: boolean;
+	/** Validate the authoritative record under the goal lock; a message rejects the mutation. */
+	validateFresh?: (goal: GoalRecord) => string | undefined;
+	/** An immediate setter may already be satisfied on the validated disk record. */
+	alreadyApplied?: (goal: GoalRecord) => boolean;
+	/** Rebase local usage onto the locked record only after validateFresh accepts it. */
+	rebaseUsage?: boolean;
 	/** Mutate a clone of the focused goal. May ignore its input to produce a fixed record. */
 	mutate: (goal: GoalRecord) => GoalRecord;
 	/** Ledger events appended best-effort AFTER the authoritative file write. */
@@ -62,6 +72,7 @@ export interface GoalMutationSpec {
 
 export interface GoalMutationResult {
 	ok: true;
+	unchanged?: true;
 	goal: GoalRecord;
 	previousGoalId: string | null;
 	goalId: string | null;

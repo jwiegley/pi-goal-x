@@ -22,7 +22,7 @@ import {
 } from "../extensions/storage/goal-files.ts";
 import { acquireGoalLock } from "../extensions/storage/goal-lock.ts";
 import { appendGoalEvent, goalLedgerPath, invalidateGoalLedgerCache, readGoalLedger, readGoalLedgerForGoal } from "../extensions/goal-ledger.ts";
-import { diffGoalRefreshState } from "../extensions/goal-commands.ts";
+import { diffGoalRefreshState } from "../extensions/goal-status.ts";
 import { removeDir, tempDir } from "./support/fs.ts";
 
 const EXT_ROOT = fileURLToPath(new URL("../extensions/", import.meta.url));

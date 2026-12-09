@@ -33,7 +33,8 @@ import { deriveAuditorDashboardModel, deriveAuditResultCard } from "../../extens
 import { deriveTasksFromObjective } from "../../extensions/goal-task-derive.ts";
 import { buildGoalStatusText } from "../../extensions/goal-status.ts";
 import { buildTaskSummary, buildCompletionReport } from "../../extensions/goal-policy.ts";
-import { buildGoalListText, goalSelectorLabel } from "../../extensions/goal-pool.ts";
+import { buildGoalListText } from "../../extensions/goal-detail.ts";
+import { goalSelectorLabel } from "../../extensions/goal-pool.ts";
 import { GoalAccounting, budgetLine, budgetRemaining } from "../../extensions/goal-accounting.ts";
 import { extractVerificationContract, promptSafeObjective } from "../../extensions/goal-contract.ts";
 import { normalizeGoalRecord } from "../../extensions/goal-record.ts";

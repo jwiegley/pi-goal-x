@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
 import { GOAL_COMMANDS, GOAL_KEY_ACTIONS, PAUSE_ORDERS, commandProblems } from "../extensions/goal-controls.ts";
-import { diffGoalRefreshState } from "../extensions/goal-commands.ts";
+import { diffGoalRefreshState } from "../extensions/goal-status.ts";
 import { registerLocale, setLocale } from "../extensions/i18n/index.ts";
 
 afterEach(() => setLocale("en"));
