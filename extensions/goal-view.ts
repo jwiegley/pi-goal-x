@@ -12,6 +12,8 @@ import type { AuditVerdict } from "./widgets/auditor-dashboard-model.ts";
 import type { AuditorWidgetProgress, GoalWidgetComponent } from "./widgets/goal-widget.ts";
 import type { GoalRecord } from "./goal-record.ts";
 
+import { isStaleExtensionContextError } from "./goal-session-safety.ts";
+
 const GOAL_WIDGET_KEY = "goal";
 
 /**
@@ -204,6 +206,9 @@ export class GoalView {
 				}),
 				{ placement: "aboveEditor" },
 			);
+		}).catch(error => {
+			if (!isStaleExtensionContextError(error)) throw error;
+			if (this.widgetRequest === request) this.widgetRequest = null;
 		});
 	}
 }

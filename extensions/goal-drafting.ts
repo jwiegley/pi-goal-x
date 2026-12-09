@@ -17,7 +17,8 @@ import { latestActiveCustomEntries } from "./goal-session-entries.ts";
 
 type GoalDraftMode = GoalDraftingFocus | "tweak";
 
-export const DRAFT_ENTRY = "pi-goal-draft";
+import { DRAFT_ENTRY } from "./goal-startup.ts";
+export { DRAFT_ENTRY };
 const DRAFT_ENTRY_VERSION = 1;
 
 /**
