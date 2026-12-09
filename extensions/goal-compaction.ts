@@ -1,5 +1,5 @@
 import { truncateText } from "./goal-display.ts";
-import { latestAuditorResultForGoal, latestAuditForGoal, latestEventsForGoal, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { latestAuditorResultForGoal, latestAuditForGoal, latestEventsForGoal, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { type GoalRecord } from "./goal-record.ts";
 import { taskIndex } from "./goal-task-index.ts";
 

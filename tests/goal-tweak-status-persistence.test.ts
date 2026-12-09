@@ -221,6 +221,7 @@ for(const answer of ["Cancel", "Continue chatting"]){
 	test(`unconfirmed budget proposal (${answer}) preserves disk state`,async t=>{
 		const cwd=newTmpDir("tweak-budget-cancel-");const h=createHarness(cwd);
 		t.after(()=>{h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+		await h.sessionStart();
 		await createGoalWithTasks(h,"Objective",[{id:"one",title:"One"}]);
 		await h.commands.get("goal-tweak")!.handler("Set budget to 100",h.ctx);
 		const before=diskGoal(cwd);
@@ -244,6 +245,7 @@ for (const budget of [undefined, null, 1, 50000]) {
 	test(`guided creation reports and persists budget ${budget}`, async t => {
 		const cwd = newTmpDir("create-budget-"); const h = createHarness(cwd);
 		t.after(() => {h.core.scheduler.shutdown(); h.core.clearContinuationState(); rmSync(cwd, {recursive:true,force:true});});
+		await h.sessionStart();
 		await h.commands.get("goal")!.handler("Keep objective", h.ctx);
 		const pending = runProposal(h, proposalParams("Keep objective", budget === undefined ? {} : {token_budget: budget}));
 		await confirmDialog(h, pending);
@@ -256,6 +258,7 @@ for (const budget of [undefined, null, 5, 50000]) {
 	test(`budget-only tweak ${budget} preserves progress and recovers only with remaining budget`, async t => {
 		const cwd = newTmpDir("tweak-budget-"); const h = createHarness(cwd);
 		t.after(() => {h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+		await h.sessionStart();
 		await createGoalWithTasks(h,"Keep objective",[{id:"done",title:"Finished work"}]);
 		await callTaskTool(h,"update_goal_task",{task_id:"done",status:"complete",evidence:"verified"});
 		const original = diskGoal(cwd);
@@ -283,6 +286,7 @@ for (const barrier of ["foreign", "interrupted", "claimed", "allowance"]) {
 	test(`budget recovery respects ${barrier} scheduling barrier`,async t=>{
 		const cwd=newTmpDir("tweak-budget-barrier-");const h=createHarness(cwd);
 		t.after(()=>{h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+		await h.sessionStart();
 		await createGoalWithTasks(h,"Objective",[{id:"one",title:"One"}]);
 		const goal=diskGoal(cwd);goal.tokenBudget=1;goal.usage.tokensUsed=2;goal.status="budget_limited";
 		goal.scheduler={...newGoalScheduler(barrier === "foreign" ? "other" : "tweak-status-session"),used:3};
@@ -299,6 +303,7 @@ for (const barrier of ["foreign", "interrupted", "claimed", "allowance"]) {
 test("lowering active budget stops immediately and invalidates queued dispatch",async t=>{
 	const cwd=newTmpDir("tweak-budget-lower-");const h=createHarness(cwd);
 	t.after(()=>{h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+	await h.sessionStart();
 	await createGoalWithTasks(h,"Objective",[{id:"one",title:"One"}]);
 	const goal=diskGoal(cwd);goal.usage.tokensUsed=20;
 	// A goal saved before next actions were removed still carries decision.nextAction
@@ -310,9 +315,34 @@ test("lowering active budget stops immediately and invalidates queued dispatch",
 	const saved=diskGoal(cwd);assert.equal(saved.status,"budget_limited");assert.equal(saved.scheduler?.decision,undefined);assert.notEqual(saved.scheduler?.generation,goal.scheduler?.generation);assert.equal(saved.scheduler?.used,2);
 });
 
+for (const dialog of ["tasks", "tweak"] as const) test(`${dialog} confirmation belongs to the displayed goal incarnation`, async t => {
+	const cwd = newTmpDir("confirmation-owner-"), h = createHarness(cwd);
+	t.after(() => {h.core.scheduler.shutdown(); h.core.clearContinuationState(); rmSync(cwd, {recursive:true, force:true});});
+	await h.sessionStart();
+	await createGoalWithTasks(h, "Original", [{id: "one", title: "Original task"}]);
+	const original = diskGoal(cwd);
+	if (dialog === "tweak") await h.commands.get("goal-tweak")!.handler("Revise", h.ctx);
+	const pending = dialog === "tasks"
+		? callTaskTool(h, "set_goal_tasks", {tasks: [{id: "two", title: "Proposed task"}]})
+		: runProposal(h, proposalParams("Proposed objective"));
+	assert.ok(h.hasDialog(), "confirmation must be pending before replacement");
+	const createdAt = new Date(Date.parse(original.createdAt) + 1000).toISOString();
+	writeActiveGoalFile(h.ctx, {...original, objective: "Replacement", createdAt, updatedAt: createdAt});
+	const successor = diskGoal(cwd);
+	assert.equal(successor.id, original.id);
+	assert.equal(successor.revision, original.revision);
+	assert.notEqual(successor.createdAt, original.createdAt);
+	if (dialog === "tasks") h.dialogResult("confirm");
+	else await confirmDialog(h, pending);
+	const result = await pending;
+	assert.deepEqual(diskGoal(cwd), successor);
+	assert.match(JSON.stringify(result.content), /not applied/i);
+});
+
 test("budget confirmation rejects a changed revision",async t=>{
 	const cwd=newTmpDir("tweak-budget-stale-");const h=createHarness(cwd);
 	t.after(()=>{h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+	await h.sessionStart();
 	await createGoalWithTasks(h,"Objective",[{id:"one",title:"One"}]);
 	await h.commands.get("goal-tweak")!.handler("Remove budget",h.ctx);
 	const goal=diskGoal(cwd);const pending=runProposal(h,proposalParams(goal.objective,{token_budget:null}));
@@ -324,6 +354,7 @@ test("budget confirmation rejects a changed revision",async t=>{
 for(const value of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,"50"]){
 	test(`invalid draft budget ${value} is rejected before confirmation`,async t=>{
 		const cwd=newTmpDir("tweak-budget-invalid-");const h=createHarness(cwd);t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+		await h.sessionStart();
 		await h.commands.get("goal")!.handler("Objective",h.ctx);
 		const result=await runProposal(h,proposalParams("Objective",{token_budget:value}));
 		assert.equal(h.hasDialog(),false);assert.match(JSON.stringify(result.content),/token_budget/);assert.equal(activeGoalFiles(cwd).length,0);
@@ -333,6 +364,7 @@ for(const value of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,"50"]){
 test("failed budget mutation never reports success or changes the saved goal",async t=>{
 	const cwd=newTmpDir("tweak-budget-fail-");const h=createHarness(cwd);
 	t.after(()=>{h.core.scheduler.shutdown();h.core.clearContinuationState();rmSync(cwd,{recursive:true,force:true});});
+	await h.sessionStart();
 	await createGoalWithTasks(h,"Objective",[{id:"one",title:"One"}]);
 	await h.commands.get("goal-tweak")!.handler("Set budget",h.ctx);
 	const before=diskGoal(cwd);const pending=runProposal(h,proposalParams(before.objective,{token_budget:123}));

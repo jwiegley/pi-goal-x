@@ -22,7 +22,7 @@ const extensionsDir = path.join(here, "..", "extensions");
 // goal-ledger-sink.ts is the best-effort ledger append that GoalService calls
 // for every write; it holds the retry loop and nothing else, so it owns the
 // ledger primitive on the service's behalf.
-const MUTATION_OWNERS = new Set(["goal-service.ts", "goal-ledger-sink.ts", "goal-ledger.ts", path.join("storage", "goal-files.ts")]);
+const MUTATION_OWNERS = new Set(["goal-service.ts", "goal-ledger-sink.ts", "goal-ledger.ts", "goal-ledger-core.ts", path.join("storage", "goal-files.ts")]);
 const implementationSources = (readdirSync(extensionsDir, { recursive: true }) as string[])
 	.filter((name) => name.endsWith(".ts") && !MUTATION_OWNERS.has(name))
 	.map((name) => readFileSync(path.join(extensionsDir, name), "utf8"))
@@ -45,7 +45,7 @@ describe("goal mutation boundary", () => {
 	});
 
 	it("does not import the mutation primitives from storage/goal-ledger", () => {
-		const imports = implementationSources.match(/import\s*\{[^}]*\} from ["']\.\/(?:storage\/)?goal-(?:files|ledger)\.ts["']/g) ?? [];
+		const imports = implementationSources.match(/import\s*\{[^}]*\} from ["']\.\/(?:storage\/)?goal-(?:files|ledger(?:-core)?)\.ts["']/g) ?? [];
 		for (const block of imports) {
 			for (const primitive of FORBIDDEN_CALL_SITES.map((p) => p.replace("(", ""))) {
 				assert.equal(block.includes(primitive), false, `implementation modules must not import ${primitive}`);

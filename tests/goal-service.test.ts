@@ -6,7 +6,9 @@
  *   → 4. active-file write → 5. ledger append → 6. memory commit → 7. effects
  */
 
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsDefault from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -97,6 +99,240 @@ function activeFiles(cwd: string): string[] {
 		return [];
 	}
 }
+
+for (const failure of ["edited", "replaced", "locked", "save failed"] as const) it(`refuses selected legacy write when ${failure}`, async t => {
+	const fs = (await import("node:fs")).default;
+	const {syncBuiltinESMExports} = await import("node:module");
+	const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+	const f = fixture(), rename = fs.renameSync;
+	try {
+		const file = path.join(f.cwd, f.written.activePath!);
+		const contents = JSON.stringify({...f.written, createdAt: undefined});
+		writeFileSync(file, contents);
+		t.mock.timers.enable({apis: ["Date"], now: Date.UTC(2030, 0, 1)});
+		const shown = parseGoalFileChecked(f, file)!;
+		if (failure === "edited") writeFileSync(file, contents + "\n");
+		if (failure === "replaced") {
+			writeFileSync(file + ".new", contents);
+			rename(file + ".new", file);
+		}
+		const before = readFileSync(file);
+		let attempts = 0, calls = 0;
+		if (failure === "save failed") {
+			fs.renameSync = (from, to) => {
+				if (String(to) !== file) return rename(from, to);
+				attempts++;
+				throw Object.assign(new Error("fixture: identity publication failed"), {code: "EIO"});
+			};
+			syncBuiltinESMExports();
+		}
+		const lock = failure === "locked" ? acquireGoalLock(f, shown.id) : null;
+		try {
+			assert.equal(f.service.writeSelected(f, shown, fresh => {calls++; return fresh;}), null);
+			assert.equal(calls, 0);
+			assert.equal(attempts, failure === "save failed" ? 1 : 0);
+			assert.deepEqual(readFileSync(file), before);
+		} finally {lock?.release();}
+	} finally {fs.renameSync = rename; syncBuiltinESMExports(); f.cleanup();}
+});
+
+it("persists selected legacy identity before the writeSelected callback", async t => {
+	const f = fixture();
+	try {
+		const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+		const file = path.join(f.cwd, f.written.activePath!);
+		const contents = JSON.stringify({...f.written, createdAt: undefined});
+		writeFileSync(file, contents);
+		t.mock.timers.enable({apis: ["Date"], now: Date.UTC(2030, 0, 1)});
+		const shown = parseGoalFileChecked(f, file)!;
+		assert.equal(readFileSync(file, "utf8"), contents);
+		let calls = 0;
+		const saved = f.service.writeSelected(f, shown, fresh => {
+			calls++;
+			assert.equal(JSON.parse(readFileSync(file, "utf8")).createdAt, shown.createdAt,
+				"missing permanent identity at selected callback entry");
+			return {...fresh, status: "paused"};
+		});
+		assert.equal(calls, 1);
+		assert.equal(saved?.createdAt, shown.createdAt);
+		assert.equal(parseGoalFileChecked(f, file)?.status, "paused");
+	} finally {f.cleanup();}
+});
+
+for (const buffered of [false, true]) it(`persists legacy identity before entering the mutation callback (buffered: ${buffered})`, async t => {
+	const f = fixture();
+	try {
+		const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+		const file = path.join(f.cwd, f.written.activePath!);
+		const contents = JSON.stringify({...f.written, createdAt: undefined});
+		writeFileSync(file, contents);
+		// Two identical parse-time fallback timestamps must not count as admission.
+		t.mock.timers.enable({apis: ["Date"], now: Date.UTC(2030, 0, 1)});
+		f.ref.setFocused(parseGoalFileChecked(f, file)!);
+		assert.equal(readFileSync(file, "utf8"), contents, "selection is read-only");
+		if (buffered) f.service.beginTurn(f, f.written.id);
+		let calls = 0;
+		const result = f.service.apply(f, {reconcile: false, mutate: goal => {
+			calls++;
+			const raw = readFileSync(file, "utf8");
+			assert.ok(raw.includes('"createdAt"'), "missing permanent identity on disk at callback entry");
+			assert.equal(parseGoalFileChecked(f, file)?.createdAt, goal.createdAt);
+			return {...goal, objective: "Work after admission"};
+		}});
+		assert.equal(result.ok, true);
+		assert.equal(calls, 1);
+	} finally {f.cleanup();}
+});
+
+for (const reconcile of [false, true]) for (const change of ["edit", "replace", "locked"] as const) it(`refuses buffered legacy work after ${change} without staging or changing disk (reconcile: ${reconcile})`, async () => {
+	const f = fixture();
+	try {
+		const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+		const file = path.join(f.cwd, f.written.activePath!);
+		const contents = JSON.stringify({...f.written, createdAt: undefined});
+		writeFileSync(file, contents);
+		const shown = parseGoalFileChecked(f, file)!;
+		f.ref.setFocused(shown);
+		f.service.beginTurn(f, shown.id);
+		if (change === "edit") writeFileSync(file, contents + "\n");
+		if (change === "replace") {
+			writeFileSync(file + ".new", contents);
+			(await import("node:fs")).renameSync(file + ".new", file);
+		}
+		const before = readFileSync(file);
+		const lock = change === "locked" ? acquireGoalLock(f, shown.id) : null;
+		let calls = 0;
+		try {
+			const result = f.service.apply(f, {reconcile, mutate: goal => {calls++; return goal;}});
+			assert.equal(result.ok, false);
+			assert.equal(calls, 0);
+		} finally {lock?.release();}
+		assert.equal(f.service.flushTurn(f), null);
+		assert.deepEqual(readFileSync(file), before);
+	} finally {f.cleanup();}
+});
+
+for (const buffered of [false, true]) it(`refuses work when legacy identity publication fails (buffered: ${buffered})`, async () => {
+	const fs = (await import("node:fs")).default;
+	const {syncBuiltinESMExports} = await import("node:module");
+	const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+	const f = fixture(), rename = fs.renameSync;
+	try {
+		const file = path.join(f.cwd, f.written.activePath!);
+		const contents = JSON.stringify({...f.written, createdAt: undefined});
+		writeFileSync(file, contents);
+		const shown = parseGoalFileChecked(f, file)!;
+		f.ref.setFocused(shown);
+		if (buffered) f.service.beginTurn(f, shown.id);
+		let failures = 0, calls = 0;
+		fs.renameSync = (from, to) => {
+			if (String(to) !== file) return rename(from, to);
+			failures++;
+			throw Object.assign(new Error("fixture: identity publication failed"), {code: "EIO"});
+		};
+		syncBuiltinESMExports();
+		const result = f.service.apply(f, {mutate: goal => {calls++; return goal;}});
+		assert.equal(failures, 1, "fault reached goal publication");
+		assert.equal(result.ok, false);
+		assert.equal(calls, 0);
+		assert.equal(f.service.flushTurn(f), null);
+		assert.equal(readFileSync(file, "utf8"), contents);
+	} finally {fs.renameSync = rename; syncBuiltinESMExports(); f.cleanup();}
+});
+
+it("keeps legacy creation identity through fresh reads, a locked mutation and reload", async t => {
+	const f = fixture();
+	try {
+		const {parseGoalFileChecked} = await import("../extensions/storage/goal-files.ts");
+		const file = path.join(f.cwd, f.written.activePath!);
+		const legacy = {...f.written, createdAt: undefined};
+		writeFileSync(file, JSON.stringify(legacy));
+		t.mock.timers.enable({apis: ["Date"], now: Date.UTC(2030, 0, 1)});
+		const shown = parseGoalFileChecked(f, file)!;
+		t.mock.timers.tick(1000);
+		const reloaded = parseGoalFileChecked(f, file)!;
+		assert.equal(reloaded.createdAt, shown.createdAt, "unchanged legacy file must keep its ownership across reads");
+		f.ref.setFocused(shown);
+		const result = f.service.apply(f, {reconcile: false, mutate: goal => ({...goal, objective: "Updated legacy goal"})});
+		assert.equal(result.ok, true, "locked mutation must accept original legacy owner");
+		t.mock.timers.tick(1000);
+		const saved = parseGoalFileChecked(f, file)!;
+		assert.equal(saved.createdAt, shown.createdAt);
+		assert.equal(saved.objective, "Updated legacy goal");
+	} finally {f.cleanup();}
+});
+
+it("clean shutdown retries a lock stranded after a committed write", async () => {
+	const f = fixture();
+	const originalRename = fsDefault.renameSync, originalFsync = fsDefault.fsyncSync;
+	let fail = false;
+	try {
+		f.service.beginTurn(f, f.written.id);
+		assert.equal(f.service.apply(f, {mutate: goal => ({...goal, objective: "Committed despite failure"})}).ok, true);
+		fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			originalRename(from, to);
+			if (String(to).endsWith(".md")) fail = true;
+		}) as typeof fsDefault.renameSync;
+		fsDefault.fsyncSync = fd => {if (fail) throw new Error("injected generation failure"); originalFsync(fd);};
+		syncBuiltinESMExports();
+		const result = f.service.flushTurn(f);
+		assert.equal(result?.objective, "Committed despite failure");
+		assert.equal(parseGoalFile(path.join(f.cwd, result!.activePath!))?.objective, "Committed despite failure");
+		assert.ok(f.log.diagnostics.some(item => item.source === "lock"));
+	} finally {fsDefault.renameSync = originalRename; fsDefault.fsyncSync = originalFsync; syncBuiltinESMExports();}
+	try {
+		await f.service.drainPendingUsageOnShutdown();
+		const lock = acquireGoalLock(f, f.written.id, {attempts: 1});
+		lock.release();
+	} finally {f.cleanup();}
+});
+
+it("task update retries a release failure before the next update", () => {
+	const f = fixture();
+	const originalRename = fsDefault.renameSync;
+	let failRelease = false;
+	try {
+		const seeded = f.service.apply(f, {reconcile: false, mutate: goal => ({...goal, taskList: {
+			tasks: [{id: "t1", title: "One", status: "pending"}, {id: "t2", title: "Two", status: "pending"}],
+			blockCompletion: false, proposedAt: "2026-01-01",
+		}})});
+		assert.ok(seeded.ok);
+		fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (failRelease && String(from).endsWith(".lock")) throw new Error("injected lock release failure");
+			originalRename(from, to);
+			if (String(to).endsWith(".md")) failRelease = true;
+		}) as typeof fsDefault.renameSync;
+		syncBuiltinESMExports();
+		const first = f.service.updateTask(f, {taskId: "t1", update: task => ({...task, status: "complete"})});
+		assert.equal(first.ok, true, "committed task must not be reported as failed");
+		assert.ok(f.log.diagnostics.some(item => item.source === "lock"));
+	} finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports();}
+	try {
+		const second = f.service.updateTask(f, {taskId: "t2", update: task => ({...task, status: "complete"})});
+		assert.equal(second.ok, true, "retry releases the retained lock before acquisition");
+		const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+		assert.deepEqual(disk.taskList?.tasks.map(task => task.status), ["complete", "complete"]);
+	} finally {f.cleanup();}
+});
+
+it("no-op persist after flush preserves external edits and later saves local usage", () => {
+	const f = fixture();
+	try {
+		f.service.beginTurn(f, f.written.id);
+		assert.equal(f.service.apply(f, {mutate: goal => ({...goal, objective: "Flushed"})}).ok, true);
+		const flushed = f.service.flushTurn(f);
+		assert.ok(flushed);
+		const file = path.join(f.cwd, flushed.activePath!);
+		writeFileSync(file, serializeGoalFile({...flushed, objective: "External edit", revision: (flushed.revision ?? 0) + 1}));
+		f.service.persist(f);
+		assert.equal(parseGoalFile(file)?.objective, "External edit");
+		f.ref.setFocused({...flushed, usage: {...flushed.usage, tokensUsed: flushed.usage.tokensUsed + 7}});
+		f.service.persist(f);
+		const disk = parseGoalFile(file)!;
+		assert.equal(disk.objective, "External edit");
+		assert.equal(disk.usage.tokensUsed, flushed.usage.tokensUsed + 7);
+	} finally {f.cleanup();}
+});
 
 it("keeps an old locked buffer when focus changes, then flushes without stealing focus", () => {
 	const f = fixture();
@@ -674,6 +910,156 @@ describe("cross-process mutation control (follow-up Stage 4)", () => {
 			assert.equal(disk.taskList?.tasks[0]?.status, "complete");
 			assert.equal(disk.objective, "Edited elsewhere", "the retry builds on the other writer's record");
 			assert.equal(disk.revision, (seeded.ok ? seeded.goal.revision ?? 0 : 0) + 2);
+			assert.deepEqual(readdirNames(path.join(f.cwd, ".pi", "goals", ".locks")), [], "both attempts released the lock");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("a revision retry retains a failed release for the next task attempt", () => {
+		const f = fixture();
+		const originalRename = fsDefault.renameSync;
+		let raced = false;
+		try {
+			assert.equal(f.service.apply(f, {reconcile: false, mutate: goal => ({...goal, taskList: {
+				tasks: [{id: "t1", title: "Raced task", status: "pending"}], blockCompletion: false, proposedAt: "2026-01-01",
+			}})}).ok, true);
+			const reconciled = f.ref.onReconciled;
+			f.ref.onReconciled = goal => {
+				reconciled(goal);
+				if (raced) return;
+				raced = true;
+				const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+				writeActiveGoalFile(f, {...disk, objective: "Edited elsewhere", revision: (disk.revision ?? 0) + 1});
+				fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+					if (String(from).endsWith(".lock")) throw new Error("injected retry release failure");
+					originalRename(from, to);
+				}) as typeof fsDefault.renameSync;
+				syncBuiltinESMExports();
+			};
+			assert.throws(() => f.service.updateTask(f, {taskId: "t1", update: task => ({...task, status: "complete"})}), /injected retry release failure/);
+		} finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports();}
+		try {
+			assert.equal(raced, true);
+			const next = f.service.updateTask(f, {taskId: "t1", update: task => ({...task, status: "complete"})});
+			assert.equal(next.ok, true);
+			assert.equal(parseGoalFile(path.join(f.cwd, f.written.activePath!))?.taskList?.tasks[0]?.status, "complete");
+		} finally {f.cleanup();}
+	});
+
+	it("a task retry refreshes after a writer that cannot invalidate this process cache", () => {
+		const f = fixture();
+		try {
+			const seeded = f.service.apply({ cwd: f.cwd }, {
+				reconcile: false,
+				mutate: (g) => ({
+					...g,
+					taskList: { tasks: [{ id: "t1", title: "Raced task", status: "pending" as const }], blockCompletion: false, proposedAt: new Date().toISOString() },
+				}),
+			});
+			assert.ok(seeded.ok);
+			// Another process writes between this session's reconcile and its lock.
+			const reconciled = f.ref.onReconciled;
+			let raced = false;
+			f.ref.onReconciled = (goal) => {
+				reconciled(goal);
+				if (raced) return;
+				raced = true;
+				const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+				const file = path.join(f.cwd, f.written.activePath!);
+				const temporary = file + ".other-process";
+				writeFileSync(temporary, serializeGoalFile({ ...disk, objective: "Edited elsewhere", revision: (disk.revision ?? 0) + 1 }));
+				renameSync(temporary, file);
+			};
+			const result = f.service.updateTask({ cwd: f.cwd }, {
+				taskId: "t1",
+				validate: (task) => task.status === "pending" ? { ok: true as const } : { ok: false as const, message: "not pending" },
+				update: (task) => ({ ...task, status: "complete" as const, completedAt: new Date().toISOString() }),
+			});
+			assert.equal(raced, true);
+			assert.equal(result.ok, true, result.ok ? "" : result.message);
+			const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+			assert.equal(disk.taskList?.tasks[0]?.status, "complete");
+			assert.equal(disk.objective, "Edited elsewhere", "the retry builds on the other writer's record");
+			assert.equal(disk.revision, (seeded.ok ? seeded.goal.revision ?? 0 : 0) + 2);
+			assert.deepEqual(readdirNames(path.join(f.cwd, ".pi", "goals", ".locks")), [], "both attempts released the lock");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("a task retry refreshes after an in-place writer leaves directory mtime unchanged", () => {
+		const f = fixture();
+		try {
+			const seeded = f.service.apply({ cwd: f.cwd }, {
+				reconcile: false,
+				mutate: (g) => ({
+					...g,
+					taskList: { tasks: [{ id: "t1", title: "Raced task", status: "pending" as const }], blockCompletion: false, proposedAt: new Date().toISOString() },
+				}),
+			});
+			assert.ok(seeded.ok);
+			// Another process writes between this session's reconcile and its lock.
+			const reconciled = f.ref.onReconciled;
+			let raced = false;
+			f.ref.onReconciled = (goal) => {
+				reconciled(goal);
+				if (raced) return;
+				raced = true;
+				const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+				const file = path.join(f.cwd, f.written.activePath!);
+				writeFileSync(file, serializeGoalFile({ ...disk, objective: "Edited elsewhere", revision: (disk.revision ?? 0) + 1 }));
+			};
+			const result = f.service.updateTask({ cwd: f.cwd }, {
+				taskId: "t1",
+				validate: (task) => task.status === "pending" ? { ok: true as const } : { ok: false as const, message: "not pending" },
+				update: (task) => ({ ...task, status: "complete" as const, completedAt: new Date().toISOString() }),
+			});
+			assert.equal(raced, true);
+			assert.equal(result.ok, true, result.ok ? "" : result.message);
+			const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+			assert.equal(disk.taskList?.tasks[0]?.status, "complete");
+			assert.equal(disk.objective, "Edited elsewhere", "the retry builds on the other writer's record");
+			assert.equal(disk.revision, (seeded.ok ? seeded.goal.revision ?? 0 : 0) + 2);
+			assert.deepEqual(readdirNames(path.join(f.cwd, ".pi", "goals", ".locks")), [], "both attempts released the lock");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("a concurrent pause prevents a task retry", () => {
+		const f = fixture();
+		try {
+			const seeded = f.service.apply({ cwd: f.cwd }, {
+				reconcile: false,
+				mutate: (g) => ({
+					...g,
+					taskList: { tasks: [{ id: "t1", title: "Raced task", status: "pending" as const }], blockCompletion: false, proposedAt: new Date().toISOString() },
+				}),
+			});
+			assert.ok(seeded.ok);
+			// Another process writes between this session's reconcile and its lock.
+			const reconciled = f.ref.onReconciled;
+			let raced = false;
+			f.ref.onReconciled = (goal) => {
+				reconciled(goal);
+				if (raced) return;
+				raced = true;
+				const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+				const file = path.join(f.cwd, f.written.activePath!);
+				writeFileSync(file, serializeGoalFile({ ...disk, status: "paused", revision: (disk.revision ?? 0) + 1 }));
+			};
+			const result = f.service.updateTask({ cwd: f.cwd }, {
+				taskId: "t1",
+				validate: (task) => task.status === "pending" ? { ok: true as const } : { ok: false as const, message: "not pending" },
+				update: (task) => ({ ...task, status: "complete" as const, completedAt: new Date().toISOString() }),
+			});
+			assert.equal(raced, true);
+			assert.equal(result.ok, false);
+			const disk = parseGoalFile(path.join(f.cwd, f.written.activePath!))!;
+			assert.equal(disk.status, "paused");
+			assert.equal(disk.taskList?.tasks[0]?.status, "pending");
+			assert.equal(disk.revision, (seeded.ok ? seeded.goal.revision ?? 0 : 0) + 1);
 			assert.deepEqual(readdirNames(path.join(f.cwd, ".pi", "goals", ".locks")), [], "both attempts released the lock");
 		} finally {
 			f.cleanup();

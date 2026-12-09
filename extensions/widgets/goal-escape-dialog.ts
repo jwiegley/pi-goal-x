@@ -20,6 +20,7 @@ type EscapeDialogResult = "complete_without_audit" | "continue_working";
 export async function showEscapeDialog(
 	ctx: ExtensionContext,
 	goalObjective: string,
+	signal?: AbortSignal,
 ): Promise<EscapeDialogResult> {
 	if (!ctx.hasUI) {
 		// Fallback for headless/RPC mode — return "continue" as the safe default
@@ -51,6 +52,6 @@ export async function showEscapeDialog(
 		cancelValue: "continue_working",
 		cancelHint: t("continue working"),
 		maxHeight: "50%",
-	});
+	}, signal);
 	return choice ?? "continue_working";
 }

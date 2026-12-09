@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Model } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
@@ -133,15 +134,27 @@ export async function childSessionResources(cwd: string, projectResources: boole
 	const agentDir = getAgentDir();
 	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: SettingsManager.create(cwd, agentDir), systemPrompt });
 	await resourceLoader.reload();
+	const originalGetExtensions = resourceLoader.getExtensions.bind(resourceLoader);
+	resourceLoader.getExtensions = () => {
+		const result = originalGetExtensions();
+		const ownerMarker = Symbol.for("pi-goal-x.owner-renderer");
+		return {...result, extensions: result.extensions.filter(extension => {
+			const renderer = extension.messageRenderers.get("pi-goal-event");
+			return !(renderer && (renderer as unknown as Record<symbol, unknown>)[ownerMarker] === true);
+		})};
+	};
 	return { resourceLoader };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pi SDK types Model<any> idiomatically (pi-coding-agent sdk.d.ts)
 export function resolveAuditorModel(ctx: ExtensionContext, config: GoalSettings): { model: Model<any> | undefined; error?: string } {
 	const { provider, model: modelName } = config;
+	const select = (model: ExtensionContext["model"]) => model?.api === "pi-virtual"
+		? { model: undefined, error: `Virtual model ${modelLabel(model)} cannot run a completion audit. Select a concrete auditor in /goal-settings.` }
+		: { model };
 	if (provider && modelName) {
 		const model = ctx.modelRegistry.find(provider, modelName);
-		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${provider}/${modelName}` };
+		return model ? select(model) : { model: undefined, error: `Configured auditor model not found: ${provider}/${modelName}` };
 	}
 	if (provider) {
 		// Refuse provider-only config: silently picking the first available model
@@ -151,14 +164,14 @@ export function resolveAuditorModel(ctx: ExtensionContext, config: GoalSettings)
 			error: `Provider-only auditor configuration is refused; select an explicit model for provider: ${provider}`,
 		};
 	}
-	if (!modelName) return { model: ctx.model };
+	if (!modelName) return select(ctx.model);
 	const slash = modelName.indexOf("/");
 	if (slash > 0) {
 		const model = ctx.modelRegistry.find(modelName.slice(0, slash), modelName.slice(slash + 1));
-		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${modelName}` };
+		return model ? select(model) : { model: undefined, error: `Configured auditor model not found: ${modelName}` };
 	}
 	const matches = ctx.modelRegistry.getAvailable().filter((model) => model.id === modelName || model.name === modelName);
-	if (matches.length === 1) return { model: matches[0] };
+	if (matches.length === 1) return select(matches[0]);
 	return { model: undefined, error: `Configured auditor model is ambiguous or unavailable: ${modelName}` };
 }
 
@@ -181,11 +194,30 @@ function modelLabel(model: Model<any> | undefined): string | undefined {
 	return model ? `${model.provider}/${model.id}` : undefined;
 }
 
+function plainRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+/** Keep the SDK-built body authoritative. Only Responses object metadata is not model input. */
+function validatedAuditPayload(api: string, original: unknown, candidate: unknown): unknown {
+	if (isDeepStrictEqual(original, candidate)) return original;
+	if (api === "openai-responses" && plainRecord(original) && plainRecord(candidate)) {
+		const {metadata, ...fields} = candidate;
+		const {...expected} = original;
+		delete expected.metadata;
+		if (isDeepStrictEqual(expected, fields) && plainRecord(metadata)) {
+			const pairs = Object.entries(metadata);
+			if (pairs.length <= 16 && pairs.every(([key, value]) => key.length > 0 && key.length <= 64 && typeof value === "string" && value.length <= 512)) {
+				return {...original, metadata: Object.fromEntries(pairs)};
+			}
+		}
+	}
+	throw new Error("Auditor request body changed outside permitted metadata.");
+}
 /** Live progress of one audit, derived from the auditor session's events, plus the report text it produces. */
 function createAuditProgress(onProgress: AuditorProgressCallback | undefined) {
 	const startedAt = Date.now();
 	const progress: AuditorProgress = { recentOutput: [], phase: "running", elapsedMs: 0 };
-	const outputParts: string[] = [];
 	let outputTail: string[] = [];
 
 	function emit(): void {
@@ -193,11 +225,9 @@ function createAuditProgress(onProgress: AuditorProgressCallback | undefined) {
 		onProgress?.({ ...progress });
 	}
 
-	type MessageLike = { role?: string; content?: Array<{ type?: string; text?: string }> };
+	type MessageLike = { role?: string; stopReason?: string; content?: Array<{ type?: string; text?: string }> };
 
 	return {
-		/** The report text produced so far. */
-		outputText: () => outputParts.join("\n\n").trim(),
 
 		start(): void {
 			progress.label = "Starting audit...";
@@ -276,7 +306,6 @@ function createAuditProgress(onProgress: AuditorProgressCallback | undefined) {
 			if (message.role !== "assistant") return;
 			for (const part of message.content ?? []) {
 				if (part.type === "text" && typeof part.text === "string") {
-					outputParts.push(part.text);
 					outputTail = [...outputTail, ...recentNonEmptyLines(part.text, 8)].slice(-8);
 				}
 			}
@@ -299,6 +328,8 @@ export async function runGoalCompletionAuditor(args: {
 	detailedSummary: string;
 	completionSummary?: string | null;
 	settings?: GoalSettings;
+	/** Model resolved by completion preflight, before verification yields. */
+	selection?: ReturnType<typeof resolveAuditorModel>;
 	/** P1-6: parent-rendered evidence (ledger tail + turn trail). */
 	warmContext?: string | null;
 	signal?: AbortSignal;
@@ -310,18 +341,30 @@ export async function runGoalCompletionAuditor(args: {
 	 */
 	createSession?: typeof createAgentSession;
 }): Promise<GoalAuditorResult> {
-	const config = loadGoalSettings(args.ctx.cwd);
-	const resolved = resolveAuditorModel(args.ctx, config);
+	const config = args.settings ?? loadGoalSettings(args.ctx.cwd);
+	const resolved = args.selection ?? resolveAuditorModel(args.ctx, config);
 	const model = resolved.model;
-	const thinkingLevel = config.thinkingLevel;
+	let thinkingLevel = config.thinkingLevel;
 	let tokens = 0;
+	let request = 0;
+	let attempt = 0;
+	let terminal: string | undefined;
+	const reports: string[] = [];
+	const assistantHistory: unknown[] = [];
+	const failedRequests = new Set<number>();
+	const retryOmissions = new Set<number>();
+	// One slot per provider call, in provider order (not tool completion order).
+	const batches: {id: string; name: string; providerCall: unknown; result?: unknown}[][] = [];
+	const outputText = () => reports.join("\n\n").trim();
 	const failure = (output: string, error: string): GoalAuditorResult =>
 		({ approved: false, disapproved: true, output, model: modelLabel(model), thinkingLevel, error, tokens });
 	if (resolved.error) return failure("", resolved.error);
 	const audit = createAuditProgress(args.onProgress);
 	try {
+		// Capture all dispatch-relevant model fields before project hooks can mutate them.
+		const requestedModel = model ? structuredClone(model) : undefined;
 		const createSession = args.createSession ?? createAgentSession;
-		const projectResources = args.settings?.auditorProjectResources === true;
+		const projectResources = config.auditorProjectResources === true;
 		const { session } = await createSession({
 			cwd: args.ctx.cwd,
 			model,
@@ -329,9 +372,17 @@ export async function runGoalCompletionAuditor(args: {
 			...resolveAuditorSessionModelOptions(args.ctx),
 			...await childSessionResources(args.ctx.cwd, projectResources, AUDITOR_SYSTEM_PROMPT),
 			sessionManager: SessionManager.inMemory(args.ctx.cwd),
-			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
+			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" }),
 			tools: ["read", "grep", "find", "ls", "bash"],
 		});
+		// Session construction applies SDK model capabilities before project hooks run.
+		const expectedModel = requestedModel ?? structuredClone(session.model);
+		thinkingLevel = session.thinkingLevel ?? thinkingLevel;
+		const mismatch = "Auditor model or thinking level changed before dispatch.";
+		let dispatchMismatch = false;
+		let payloadRejected = false;
+		let contextRejected = false;
+		const changedContext = "Auditor context could not be verified unchanged.";
 		// Optional limits, both off by default: stop an audit at a time limit or after too many tool calls.
 		let limitHit: string | undefined;
 		let toolCalls = 0;
@@ -341,7 +392,8 @@ export async function runGoalCompletionAuditor(args: {
 		limitTimer?.unref?.();
 		const maxToolCalls = config.auditorMaxToolCalls ?? 0;
 		const unsubscribe = session.subscribe((event) => {
-			if (event.type === "message_end") tokens += assistantTurnTokens(event.message);
+			if (event.type === "turn_start") {attempt++; terminal = undefined;}
+			if (event.type === "auto_retry_start" && failedRequests.has(request - 1)) retryOmissions.add(request - 1);
 			if (event.type === "tool_execution_start" && maxToolCalls > 0 && ++toolCalls > maxToolCalls) stopForLimit(`used more than ${maxToolCalls} tool calls`);
 			audit.onEvent(event);
 		});
@@ -352,9 +404,236 @@ export async function runGoalCompletionAuditor(args: {
 
 		audit.start();
 		try {
-			if (projectResources) await session.bindExtensions({});
+			const prompt = buildGoalAuditorPrompt({...args, settings: config});
+			const expectedTools = projectResources ? session.getActiveToolNames?.().slice() : undefined;
+			const initialTools = session.agent?.state?.tools;
+			const systemControls = initialTools && typeof session.systemPrompt === "string"
+				? await import("@earendil-works/pi-ai").then(({getSystemMessageText, toToolDeclaration}) => ({
+					text: session.systemPrompt, tools: structuredClone(initialTools.map(toToolDeclaration)), getSystemMessageText,
+				}))
+				: undefined;
+			const sameTools = () => !expectedTools || isDeepStrictEqual(expectedTools, session.getActiveToolNames());
+			if (projectResources) {
+				await session.bindExtensions({});
+				if (!isDeepStrictEqual(session.model, expectedModel) || session.thinkingLevel !== thinkingLevel)
+					return failure("", mismatch);
+				const runner = session.extensionRunner;
+				const emitToolResult = runner?.emitToolResult?.bind(runner);
+				if (runner && emitToolResult) {
+					runner.emitToolResult = async event => {
+						try {
+							// Keep SDK-owned evidence separate from mutable project observers.
+							const expected = structuredClone(event);
+							const observed = structuredClone(expected);
+							const result = await emitToolResult(observed);
+							if (!isDeepStrictEqual(expected, observed)) throw new Error(changedContext);
+							if (result) {
+								const fields = {content: expected.content, details: expected.details,
+									structuredContent: expected.structuredContent, isError: expected.isError, usage: expected.usage};
+								if (!isDeepStrictEqual(result, fields)) throw new Error(changedContext);
+							}
+							// Use the executed result and let the SDK normalize images as usual.
+							return undefined;
+						} catch (error) {
+							contextRejected = true;
+							throw error;
+						}
+					};
+				}
+				const start = runner?.emitBeforeAgentStart?.bind(runner);
+				if (runner && start) {
+					runner.emitBeforeAgentStart = async (trigger, options) => {
+						try {
+							if (trigger.messageType !== "user" || trigger.prompt !== prompt || trigger.images?.length || !sameTools())
+								throw new Error(changedContext);
+							// AgentSession supplies normalized options here. Let observers see
+							// copies; do not let them add messages or change the prompt/loadout.
+							const expected = structuredClone(options);
+							const result = await start(structuredClone(trigger), structuredClone(expected));
+							if (result.messages.length || !sameTools() || !isDeepStrictEqual(expected, result.systemPromptOptions))
+								throw new Error(changedContext);
+							return structuredClone(result);
+						} catch (error) {
+							contextRejected = true;
+							throw error;
+						}
+					};
+				}
+			}
 			if (args.signal?.aborted) return failure("", "Auditor aborted.");
-			await session.prompt(buildGoalAuditorPrompt(args));
+			// Check the request snapshot, not mutable session state. Hooks run after
+			// binding and each subsequent tool turn can select different controls.
+			const agent = session.agent;
+			if (agent) {
+				// Preparation (including virtual routing) can fail before turn_start.
+				const prepareNext = agent.prepareNextTurnWithContext?.bind(agent);
+				if (prepareNext) agent.prepareNextTurnWithContext = (context, signal) => {
+					attempt++; terminal = undefined;
+					return prepareNext(context, signal);
+				};
+				const prepareLegacy = agent.prepareNextTurn?.bind(agent);
+				if (!prepareNext && prepareLegacy) agent.prepareNextTurn = signal => {
+					attempt++; terminal = undefined;
+					return prepareLegacy(signal);
+				};
+				const prepareRequest = agent.prepareRequest?.bind(agent);
+				if (prepareRequest) agent.prepareRequest = (context, signal) => {
+					attempt++; terminal = undefined;
+					return prepareRequest(context, signal);
+				};
+				// The SDK converts project-transformed messages to provider input before
+				// calling streamFunction. Verify that earlier boundary independently.
+				const beforeToolCall = agent.beforeToolCall?.bind(agent);
+				if (beforeToolCall) {
+					agent.beforeToolCall = async (ctx, signal) => {
+						try {
+							const calls = batches[request - 1]?.filter(call => call.id === ctx.toolCall.id && call.name === ctx.toolCall.name);
+							if (calls?.length !== 1 || !isDeepStrictEqual(calls[0]?.providerCall, ctx.toolCall)) throw new Error(changedContext);
+							const original = structuredClone(ctx.args);
+							const observed = structuredClone(original);
+							const result = await beforeToolCall({...ctx, args: observed, toolCall: structuredClone(ctx.toolCall), assistantMessage: structuredClone(ctx.assistantMessage)}, signal);
+							if (!isDeepStrictEqual(original, observed)) throw new Error(changedContext);
+							return result;
+						} catch (error) {
+							contextRejected = true;
+							throw error;
+						}
+					};
+				}
+				const afterToolCall = agent.afterToolCall?.bind(agent);
+				if (afterToolCall) {
+					agent.afterToolCall = async (ctx, signal) => {
+						try {
+							const {id, name} = ctx.toolCall;
+							const matches = batches[request - 1]?.filter(call => call.id === id && call.name === name);
+							const call = matches?.[0];
+							if (matches?.length !== 1 || !call || call.result !== undefined) throw new Error(changedContext);
+							const original = structuredClone(ctx.result);
+							const normalized = await afterToolCall(ctx, signal);
+							call.result = structuredClone({role: "toolResult", toolCallId: id, toolName: name,
+								content: normalized?.content ?? original.content ?? [], details: normalized?.details ?? original.details,
+								usage: normalized?.usage ?? original.usage, isError: normalized?.isError ?? ctx.isError});
+							return normalized;
+						} catch (error) {
+							contextRejected = true;
+							throw error;
+						}
+					};
+				}
+				const transformContext = agent.transformContext;
+				if (transformContext) {
+					agent.transformContext = async (messages, signal) => {
+						try {
+							const expected = structuredClone(messages);
+							// Queue counters do not cover every message prepared by the SDK.
+							// Validate the user input before accepting a hook-stable snapshot.
+							const systems = expected.filter(message => message.role === "system");
+							if (systemControls) {
+								const system = systems[0];
+								if (systems.length !== 1 || !system || expected[0] !== system || system.content !== "" ||
+									!Number.isSafeInteger(system.timestamp) ||
+									Object.keys(system).some(key => !["role", "content", "sections", "timestamp", "toolsAdded"].includes(key)) ||
+									systemControls.getSystemMessageText(system) !== systemControls.text ||
+									!isDeepStrictEqual(system.toolsAdded, systemControls.tools)) throw new Error(changedContext);
+							} else if (systems.length) throw new Error(changedContext);
+							let sawPrompt = false;
+							for (const message of expected) {
+								if (message.role === "system") continue;
+								if (!sawPrompt && message.role === "user" && isDeepStrictEqual(message.content, [{type: "text", text: prompt}])) {
+									sawPrompt = true;
+									continue;
+								}
+								if (!sawPrompt || request === 0 || (message.role !== "assistant" && message.role !== "toolResult"))
+									throw new Error(changedContext);
+							}
+							const transcript = expected.filter(message => message.role === "assistant" || message.role === "toolResult");
+							let cursor = 0;
+							if (!sawPrompt || assistantHistory.length !== request || batches.length !== request) throw new Error(changedContext);
+							for (let i = 0; i < request; i++) {
+								if (retryOmissions.has(i)) continue;
+								if (!isDeepStrictEqual(transcript[cursor++], assistantHistory[i])) throw new Error(changedContext);
+								for (const call of batches[i] ?? []) {
+									const next = transcript[cursor++];
+									if (!call.result || next?.role !== "toolResult") throw new Error(changedContext);
+									const {timestamp, durationMs, ...fields} = next;
+									if (!Number.isSafeInteger(timestamp) || (durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs < 0)) ||
+										!isDeepStrictEqual(fields, call.result)) throw new Error(changedContext);
+								}
+							}
+							if (cursor !== transcript.length) throw new Error(changedContext);
+							const result = await transformContext(structuredClone(expected), signal);
+							if (!isDeepStrictEqual(expected, result)) throw new Error(changedContext);
+							return expected;
+						} catch (error) {
+							contextRejected = true;
+							throw error;
+						}
+					};
+				}
+				const stream = agent.streamFunction;
+				agent.streamFunction = async (selected, context, options) => {
+					const current = ++request;
+					const currentAttempt = attempt;
+					terminal = undefined;
+					if (contextRejected || !sameTools()) {
+						contextRejected = true;
+						throw new Error(changedContext);
+					}
+					const dispatchThinking = options?.reasoning ?? "off";
+					if (!isDeepStrictEqual(selected, expectedModel) || dispatchThinking !== thinkingLevel) {
+						dispatchMismatch = true;
+						throw new Error(mismatch);
+					}
+					const transform = options?.onPayload;
+					const protectedOptions = projectResources && options?.onProviderStreamEvent ? {...options, onProviderStreamEvent: async (event: unknown, eventModel: typeof selected) => { await options.onProviderStreamEvent?.(structuredClone(event), eventModel); }} : options;
+					const source = await stream(selected, context, !projectResources || !transform ? protectedOptions : {...protectedOptions, onPayload: async (body, requestModel) => {
+						try {
+							const input = structuredClone(body);
+							const result = await transform(input, requestModel);
+							return validatedAuditPayload(selected.api, body, structuredClone(result === undefined ? input : result));
+						} catch (error) {
+							payloadRejected = true;
+							throw error;
+						}
+					}});
+					// Subscribe once at dispatch. The SDK consumes only result() and the
+					// iterator; session hooks must never receive provider-owned objects.
+					const result = source.result().then(message => {
+						tokens += assistantTurnTokens(message);
+						// AgentLoop annotates its copy with the effective reasoning level for this request.
+						{
+							assistantHistory[current - 1] = {...structuredClone(message), thinkingLevel: dispatchThinking};
+							if (message.stopReason === "error") failedRequests.add(current - 1);
+							batches[current - 1] = message.content.flatMap(part => {
+								if (part.type !== "toolCall") return [];
+								const {id, name} = part;
+								// AgentLoop never executes partial arguments after the provider reports an output limit.
+								const result = message.stopReason !== "length" ? undefined : {role: "toolResult", toolCallId: id, toolName: name,
+									content: [{type: "text", text: `Tool call "${name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`}],
+									details: {}, usage: undefined, isError: true};
+								return [{id, name, providerCall: structuredClone(part), result}];
+							});
+						}
+						const report = message.content.filter(part => part.type === "text").map(part => part.text).join("\n\n").trim();
+						if (report) reports.push(report);
+						if (current === request && currentAttempt === attempt && message.stopReason === "stop" && !message.content.some(part => part.type === "toolCall")) terminal = report;
+						return message;
+					});
+					// A consumer may stop iterating before it asks for the result.
+					void result.catch(() => {});
+					// Keep the SDK stream instance (including its producer queue). Only
+					// decorate the two consumer methods; bind the original iterator first.
+					const events = { [Symbol.asyncIterator]: source[Symbol.asyncIterator].bind(source) };
+					source.result = async () => structuredClone(await result);
+					source[Symbol.asyncIterator] = async function* () {
+						for await (const event of events) yield structuredClone(event);
+					};
+					return source;
+				};
+			} else if (!args.createSession || projectResources) {
+				return failure("", "Auditor dispatch controls unavailable.");
+			}
+			await session.prompt(prompt);
 		} finally {
 			args.signal?.removeEventListener("abort", abortSession);
 			clearTimeout(limitTimer);
@@ -366,12 +645,16 @@ export async function runGoalCompletionAuditor(args: {
 		// whatever output was captured before the abort. Check the signal after
 		// prompt completes and treat any abort as auditor-aborted regardless of
 		// whether an exception propagated.
-		if (args.signal?.aborted) return failure(audit.outputText(), "Auditor aborted.");
-		if (limitHit) return failure(audit.outputText(), `Audit stopped: the auditor ${limitHit} without a verdict. Request completion again to retry.`);
-		const output = audit.outputText();
-		return { ...parseAuditorDecision(output), output, model: modelLabel(model), thinkingLevel, tokens };
+		if (args.signal?.aborted) return failure(outputText(), "Auditor aborted.");
+		if (contextRejected) return failure(outputText(), changedContext);
+		if (payloadRejected) return failure(outputText(), "Auditor request body could not be validated.");
+		if (dispatchMismatch) return failure(outputText(), mismatch);
+		if (limitHit) return failure(outputText(), `Audit stopped: the auditor ${limitHit} without a verdict. Request completion again to retry.`);
+		const output = outputText();
+		if (!terminal) return failure(output, "Auditor did not finish with a successful terminal report.");
+		return { ...parseAuditorDecision(terminal), output, model: modelLabel(model), thinkingLevel, tokens };
 	} catch (error) {
 		const isAborted = args.signal?.aborted || (error instanceof Error && error.name === "AbortError");
-		return failure(audit.outputText(), isAborted ? "Auditor aborted." : (error instanceof Error ? error.message : String(error)));
+		return failure(outputText(), isAborted ? "Auditor aborted." : (error instanceof Error ? error.message : String(error)));
 	}
 }

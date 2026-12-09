@@ -54,6 +54,10 @@ export class GoalAccounting {
 		return hit;
 	}
 
+	isStoppedFor(goalId: string): boolean {
+		return this.stoppedGoalId === goalId;
+	}
+
 	get goalId(): string | null {
 		return this.activeGoalId;
 	}

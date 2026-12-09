@@ -31,21 +31,23 @@ export interface TaskConfirmationResult {
 	decision: "confirm" | "cancel";
 }
 
-export async function showTaskConfirmation(ctx: ExtensionContext, proposalText: string): Promise<TaskConfirmationResult> {
+export async function showTaskConfirmation(ctx: ExtensionContext, proposalText: string, signal?: AbortSignal): Promise<TaskConfirmationResult> {
+	if (signal?.aborted) return { decision: "cancel" };
 	if (process.env.PI_GOAL_AUTO_CONFIRM === "1") return { decision: "confirm" };
 	if (!ctx.hasUI) return { decision: process.env.PI_GOAL_AUTO_CONFIRM === "0" ? "cancel" : "confirm" };
 	if (ctx.mode !== "rpc" && typeof ctx.ui.custom === "function") {
-		const result = await showTaskListConfirmationDialog(ctx, proposalText);
+		const result = await showTaskListConfirmationDialog(ctx, proposalText, signal);
+		if (signal?.aborted) return { decision: "cancel" };
 		if (result) return result;
 	}
 	const confirmLabel = t("Confirm task list");
 	const keepLabel = t("Keep current tasks");
 	if (typeof ctx.ui.select !== "function") return { decision: "cancel" };
-	const answer = await ctx.ui.select(`${t("Task list confirmation")}\n\n${proposalText}`, [confirmLabel, keepLabel]);
-	return { decision: answer === confirmLabel ? "confirm" : "cancel" };
+	const answer = await ctx.ui.select(`${t("Task list confirmation")}\n\n${proposalText}`, [confirmLabel, keepLabel], {signal});
+	return { decision: !signal?.aborted && answer === confirmLabel ? "confirm" : "cancel" };
 }
 
-async function showTaskListConfirmationDialog(ctx: ExtensionContext, proposalText: string): Promise<TaskConfirmationResult | undefined> {
+async function showTaskListConfirmationDialog(ctx: ExtensionContext, proposalText: string, signal?: AbortSignal): Promise<TaskConfirmationResult | undefined> {
 	const bodyLines = proposalText.split("\n");
 	const maxBody = 16;
 	const decision = await showChoiceDialog<TaskConfirmationResult["decision"]>(ctx, {
@@ -63,6 +65,6 @@ async function showTaskListConfirmationDialog(ctx: ExtensionContext, proposalTex
 		cancelValue: "cancel",
 		cancelHint: t("keep current tasks"),
 		maxHeight: "60%",
-	});
+	}, signal);
 	return decision ? { decision } : undefined;
 }

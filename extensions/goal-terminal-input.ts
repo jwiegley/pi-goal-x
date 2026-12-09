@@ -64,8 +64,8 @@ export function goalTerminalInput(core: TerminalInputCore, ctx: ExtensionContext
 			if (core.view.auditProgress && matches("interruptAudit")) { core.view.abortAudit(); return { consume: true }; }
 			if (core.view.isDashboardExpanded() && matches("dashboard.collapse")) { core.view.toggleDashboardExpanded(); return { consume: true }; }
 			if (matches("pause") && ((core.state.goal?.status === "active" && core.state.goal.autoContinue) || (core.state.goal?.status === "paused" && !ctx.isIdle()))) {
-				core.interruption.pause(ctx);
-				// Preserve Pi's ordinary Escape handling for the default combined stop.
+				if (!core.interruption.pause(ctx)) return { consume: true };
+				// Only a successful combined stop may fall through to Pi's own interrupt.
 				return matchesKey(data, "escape") && settings.pauseOrder === "together" ? undefined : { consume: true };
 			}
 			// Follow Pi's configured interrupt key.

@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 
 import { createGoal, goalFocusDetails } from "../../extensions/goal-record.ts";
 import { activePathForGoal, parseGoalFile, serializeGoalFile, writeActiveGoalFile } from "../../extensions/storage/goal-files.ts";
+import {acquireGoalLock, type GoalLock} from "../../extensions/storage/goal-lock.ts";
 import { appendGoalEvent, goalLedgerPath } from "../../extensions/goal-ledger.ts";
 import { activeGoalFiles, ledgerEvents, removeDir, tempDir } from "../support/fs.ts";
 
@@ -753,6 +754,40 @@ describe("confirmation and audit UX (follow-up Stage 2)", () => {
 		} finally {
 			f.cleanup();
 		}
+	});
+
+	it("/goal-clear refuses same-revision edits made during confirmation", async () => {
+		const f = fixture();
+		try {
+			const h = createHarness({cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true, confirm: async () => {
+				const file = path.join(f.cwd, ".pi", "goals", activeGoalFiles(f.cwd)[0]!);
+				const disk = parseGoalFile(file)!;
+				writeFileSync(file, serializeGoalFile({...disk, objective: "Edited without revision bump"}));
+				return true;
+			}});
+			await start(h);
+			await h.commands.get("goal-clear").handler("", h.ctx);
+			assert.equal(activeGoalFiles(f.cwd).length, 1);
+			assert.equal(readdirSync(path.join(f.cwd, ".pi", "goals", "archived")).length, 0);
+			assert.equal(parseGoalFile(path.join(f.cwd, ".pi", "goals", activeGoalFiles(f.cwd)[0]!))?.objective, "Edited without revision bump");
+		} finally {f.cleanup();}
+	});
+
+	it("/goal-clear keeps focus when buffered work cannot flush", async () => {
+		const f = fixture(); let held: GoalLock | undefined;
+		try {
+			const h = createHarness({cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true, confirm: async () => {
+				held = acquireGoalLock({cwd: f.cwd}, f.goal.id);
+				return true;
+			}});
+			await start(h);
+			h.core.goalService.beginTurn(h.ctx, f.goal.id);
+			assert.equal(h.core.goalService.apply(h.ctx, {reconcile: false, mutate: goal => ({...goal, objective: "Buffered work"})}).ok, true);
+			await h.commands.get("goal-clear").handler("", h.ctx);
+			assert.equal(h.core.state.focusedGoalId, f.goal.id);
+			assert.equal(activeGoalFiles(f.cwd).length, 1);
+			assert.equal(readdirSync(path.join(f.cwd, ".pi", "goals", "archived")).length, 0);
+		} finally {held?.release(); f.cleanup();}
 	});
 
 	it("/goal-clear headless returns guidance without mutation", async () => {

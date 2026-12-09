@@ -101,6 +101,7 @@ describe("isolated oracle session", () => {
 		assert.equal(captured.modelRuntime, runtime);
 		assert.ok(captured.sessionManager);
 		assert.ok(captured.settingsManager);
+		assert.equal(captured.settingsManager.settings.cacheWarming, "off");
 		assert.match(captured.resourceLoader.getSystemPrompt(), /blocker adviser/);
 		assert.deepEqual(captured.resourceLoader.getExtensions().extensions, []);
 		assert.deepEqual(result, { ok: false, errorCode: "aborted", message: "Oracle consultation aborted.", tokens: 0 });
@@ -130,13 +131,16 @@ describe("isolated oracle session", () => {
 	it("counts the child's tokens and shuts its extensions down before disposing it (#203, #205)", async () => {
 		const order: string[] = [];
 		let listener: ((event: unknown) => void) | undefined;
+		const agent = {streamFunction: async () => ({result: async () => ({role: "assistant", usage: {input: 40, output: 2}}), async *[Symbol.asyncIterator]() {}})};
 		const run = await runBlockerOracle({
 			ctx: { cwd: "/tmp/goal-oracle", modelRegistry: { runtime: {}, find: () => ({ provider: "fixture", id: "fixture" }) } } as any,
 			goal: goal(), reason: "stuck", attemptedActions: [], recentEvidence: "",
 			settings: { enabled: true, provider: "fixture", model: "fixture", projectResources: true, maxFailedAttemptsPerBlocker: 2 },
 			createSession: async () => ({ session: {
+				agent,
 				prompt: async () => {
-					listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 40, output: 2 } } });
+					await (await agent.streamFunction()).result();
+					listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 0, output: 0 } } });
 					listener?.({ type: "message_end", message: { role: "user", usage: { input: 999 } } });
 				},
 				abort: () => {},

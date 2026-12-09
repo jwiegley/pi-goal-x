@@ -192,6 +192,21 @@ test("goal facts stay exact beyond the retained window while memory and the chec
 	assert.equal(readCheckpoint(ctx).goalId, "goal-39", "the single checkpoint follows the newest goal read");
 });
 
+test("near-limit valid recent events cannot overflow the goal index cache", t => {
+	const ctx = tempCtx(t);
+	const events: GoalLedgerEvent[] = Array.from({length: 12}, (_, i) => ({type: "task_complete", goalId: "large", taskId: `t${i}`, evidence: "x".repeat(900_000), at: "2026-09-01"}));
+	appendGoalEvents(ctx, events);
+	invalidateGoalLedgerCache();
+	const result = readGoalLedgerForGoal(ctx, "large");
+	assert.equal(result.malformed, 0);
+	assert.ok(goalLedgerCacheStats().bytes <= 8 * 1024 * 1024);
+	assert.ok(goalLedgerCacheStats().entries > 0, "large index remains cached");
+	assert.ok(fs.existsSync(checkpointPath(ctx)), "large index writes a bounded checkpoint");
+	invalidateGoalLedgerCache();
+	assert.equal(readGoalLedgerForGoal(ctx, "large").malformed, 0);
+	assert.ok(goalLedgerCacheStats().bytes <= 8 * 1024 * 1024);
+});
+
 test("oversized lines are malformed and never stop later events or appear in windows", t => {
 	const ctx = tempCtx(t);
 	appendGoalEvents(ctx, [{ type: "task_complete", goalId: "g1", taskId: "before", at: "2026-09-01" }]);

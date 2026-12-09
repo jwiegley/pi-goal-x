@@ -53,11 +53,18 @@ export function createGoalEngine(
 	const loadCommands = () => commandsReady ??= import("./goal-commands.ts").then(({ goalCommandInvoker }) => { runCommand = goalCommandInvoker(core); });
 	core.invokeGoalCommand = (id, args, ctx) => runCommand ? runCommand(id, args, ctx) : loadCommands().then(() => runCommand!(id, args, ctx));
 
-	// A draft loads the tools before its first request (see loadTools), so the proposal shows its call in full.
+	// Load draft tools before the first request so the proposal renders in full.
 	let toolsReady: Promise<void> | undefined;
-	const loadTools = () => toolsReady ??= Promise.all([import("./goal-core-tools.ts"), import("./goal-task-tools.ts"), import("./goal-completion.ts"), import("./goal-drafting-tools.ts")])
-		.then(([{ registerCoreTools }, { registerTaskTools }, { runGoalCompletionFlow }, { registerDraftingTools }]) => {
-			registerCoreTools(core, { runGoalCompletionFlow });
+	const loadTools = () => toolsReady ??= Promise.all([import("./goal-core-tools.ts"), import("./goal-task-tools.ts"), import("./goal-drafting-tools.ts")])
+		.then(([{ registerCoreTools }, { registerTaskTools }, { registerDraftingTools }]) => {
+			registerCoreTools(core, { runGoalCompletionFlow: async (owner, ctx, summary, signal) => {
+				const initialGoal = owner.state.goal;
+				const incarnation = initialGoal && {id: initialGoal.id, createdAt: initialGoal.createdAt};
+				const token = owner.state.focusToken(initialGoal?.id ?? "");
+				const {runGoalCompletionFlow} = await import("./goal-completion.ts");
+				if (initialGoal ? !owner.state.isTokenCurrent(token) : owner.state.goal !== null || owner.state.focusToken("").revision !== token.revision) return owner.state.cancelledResult("Goal completion", token);
+				return runGoalCompletionFlow(owner, ctx, summary, incarnation, signal);
+			} });
 			registerTaskTools(core);
 			registerDraftingTools(core);
 		});

@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { t } from "./i18n/index.ts";
 import { uiCommandHint, type GoalCommands } from "./goal-controls.ts";
 import type { GoalAccounting } from "./goal-accounting.ts";
-import { goalActivityEvents } from "./goal-ledger.ts";
+import { goalActivityEvents } from "./goal-ledger-core.ts";
 import { otherOpenGoalCount } from "./goal-pool.ts";
 import { nowIso } from "./goal-record.ts";
 import type { GoalSessionState } from "./goal-session-state.ts";

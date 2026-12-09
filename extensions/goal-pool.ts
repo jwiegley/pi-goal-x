@@ -1,7 +1,5 @@
 import {
 	displayObjectiveTitle,
-	formatDuration,
-	formatTokenValue,
 	statusLabel,
 	truncateText,
 } from "./goal-display.ts";
@@ -65,23 +63,6 @@ export function goalSelectorLabel(goal: GoalRecord, focusedGoalId: string | null
 	return `${marker} ${goal.id} | ${statusLabel(goal)} | ${mode} | ${truncateText(displayObjectiveTitle(goal.objective), 72)}${path}`;
 }
 
-export function buildGoalListText(pool: Map<string, GoalRecord>, focusedGoalId: string | null): string {
-	const open = openGoalsFromPool(pool);
-	if (open.length === 0) return "No open goals. Use /goal <objective> or /sisyphus <objective> to start immediately.";
-	const lines = [`Open goals: ${open.length}`, ""];
-	for (const goal of open) {
-		const focused = goal.id === focusedGoalId ? "*" : " ";
-		const mode = goal.sisyphus ? "sisyphus" : "goal";
-		const usage = goal.usage.tokensUsed > 0 || goal.usage.activeSeconds > 0
-			? ` · ${formatDuration(goal.usage.activeSeconds)} · ${formatTokenValue(goal.usage.tokensUsed).split(" ")[0]}`
-			: "";
-		lines.push(`${focused} ${goal.id} — ${statusLabel(goal)} · ${mode}${usage}`);
-		lines.push(`  ${displayObjectiveTitle(goal.objective)}`);
-		if (goal.activePath) lines.push(`  ${goal.activePath}`);
-	}
-	return lines.join("\n");
-}
-
 export function buildUnfocusedOpenGoalsSummary(openGoalCount: number): string {
 	return `No goal is focused in this session. ${openGoalCount} open goal${openGoalCount === 1 ? "" : "s"} exist in the goal pool. Use /goal-focus to choose the session focus before doing goal work.`;
 }
@@ -96,6 +77,7 @@ export function unfocusedOpenGoalsNotice(openGoalCount: number): string {
 }
 
 export function mergeFocusedGoalWithDisk(args: { memoryGoal: GoalRecord; diskGoal: GoalRecord }): GoalRecord {
+	if (args.memoryGoal.id !== args.diskGoal.id || args.memoryGoal.createdAt !== args.diskGoal.createdAt) return args.diskGoal;
 	const tokensUsed = Math.max(args.memoryGoal.usage.tokensUsed, args.diskGoal.usage.tokensUsed);
 	const activeSeconds = Math.max(args.memoryGoal.usage.activeSeconds, args.diskGoal.usage.activeSeconds);
 	return {

@@ -89,6 +89,76 @@ function mountRichDialog(h: ReturnType<typeof host>, tui: unknown = {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+for (const surface of ["task confirmation", "questionnaire"] as const) {
+	test(`abort before rich mount: ${surface}`, {timeout: 2000}, async () => {
+		const { showTaskConfirmation } = await import("../extensions/goal-task-confirmation.ts");
+		const h = host(), controller = new AbortController();
+		delete (h.ctx as Partial<ExtensionContext>).mode;
+		let mount: (() => void) | undefined, uiChanges = 0;
+		h.ctx.ui.setWorkingVisible = () => {uiChanges++;};
+		h.ctx.ui.custom = (factory => new Promise(resolve => {
+			mount = () => {
+				const tui = {getShowHardwareCursor: () => true, setShowHardwareCursor: () => {uiChanges++;}, requestRender() {}};
+				factory(tui as never, {fg: (_: string, s: string) => s} as never, {} as never, resolve);
+			};
+		})) as ExtensionContext["ui"]["custom"];
+		const pending = surface === "task confirmation" ? showTaskConfirmation(h.ctx, "Proposed tasks", controller.signal)
+			: runGoalQuestionnaire(h.ctx, [question], undefined, controller.signal);
+		assert.ok(mount, "host received rich dialog request");
+		controller.abort();
+		const result = await Promise.race([pending, flush().then(() => undefined)]);
+		mount();
+		await pending;
+		assert.ok(result, "abort must settle the tool without waiting for the host to mount");
+		if ("decision" in result) assert.equal(result.decision, "cancel");
+		else assert.equal(result.cancelled, true);
+		assert.equal(uiChanges, 0, "late factory must not touch cursor or spinner");
+		assert.equal(h.dialogs.length, 0);
+	});
+}
+
+for (const surface of ["rich", "select", "input", "auditor toggle"] as const) for (const fallback of surface === "rich" ? [false] : [false, true]) {
+	test(`tool abort settles pending drafting dialog: ${surface}${fallback ? " after rich fallback" : ""}`, {timeout: 2000}, async () => {
+		const h = host(), controller = new AbortController();
+		let opened = false, richCalled = false;
+		let basicShown!: () => void;
+		const shown = new Promise<void>(resolve => { basicShown = resolve; });
+		let pending: Promise<{cancelled: boolean} | {decision: string}>;
+		if (surface === "rich") {
+			const {getComponent} = mountRichDialog(h);
+			pending = runGoalQuestionnaire(h.ctx, [question], undefined, controller.signal);
+			assert.ok(getComponent()); opened = true;
+		} else {
+			if (fallback) {
+				const custom = h.ctx.ui.custom.bind(h.ctx.ui);
+				h.ctx.ui.custom = <T>(...args: Parameters<typeof custom<T>>) => {
+					richCalled = true;
+					return custom<T>(...args);
+				};
+			}
+			else Reflect.deleteProperty(h.ctx.ui, "custom");
+			const waitForCancel = (_title: string, _choices: unknown, opts?: {signal?: AbortSignal}) => new Promise<undefined>(resolve => {
+				opts?.signal?.addEventListener("abort", () => resolve(undefined), {once: true});
+				opened = true; basicShown();
+			});
+			h.ctx.ui.select = waitForCancel;
+			h.ctx.ui.input = waitForCancel;
+			pending = surface === "auditor toggle" ? showProposalDialog(h.ctx, "text", "goal", true, controller.signal)
+				: runGoalQuestionnaire(h.ctx, [{...question, options: surface === "input" ? [] : question.options}], undefined, controller.signal);
+		}
+		// A basic-only host opens the basic surface immediately. A fallback host
+		// opens custom immediately and cannot choose its fallback until custom resolves.
+		const firstOpened = fallback ? richCalled : opened;
+		if (fallback) await shown;
+		controller.abort();
+		assert.ok(firstOpened, `${surface} must open the first host surface before the caller yields`);
+		const outcome = await Promise.race([pending, flush().then(() => undefined)]);
+		assert.ok(outcome, "aborted dialog still waiting for user input");
+		if ("decision" in outcome) assert.equal(outcome.decision, "continue");
+		else assert.equal(outcome.cancelled, true);
+	});
+}
+
 test("the rich dialog commits the recommended answer on Enter (forwarded keystrokes)", async () => {
 	const h = host([9]);
 	const { done, getComponent } = mountRichDialog(h);

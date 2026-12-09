@@ -1,4 +1,6 @@
+import {withPoolMutation} from "./storage/goal-pool-generation.ts";
 import { goalStoragePath, goalPoolSnapshotPath, ensureGoalStorageDirectory } from "./storage/goal-root.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { t, tn } from "./i18n/index.ts";
 import { commandPaths, type GoalCommands } from "./goal-controls.ts";
 /**
@@ -35,7 +37,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { GOALS_DIR, isSafeActivePath, isSafeArchivedPath } from "./storage/goal-paths.ts";
-import { readGoalLedger, readGoalLedgerForGoal, type GoalLedgerEvent } from "./goal-ledger.ts";
+import { legacyReceipt, pendingLedgerFileName, RECOVERY_LEDGER_PENDING_DIR } from "./storage/goal-files.ts";
+import { readGoalLedger, readGoalLedgerForGoal, type GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { appendRecoveryLedgerEvents } from "./goal-ledger-sink.ts";
 import type { GoalRecord } from "./goal-record.ts";
 import {
@@ -75,7 +78,7 @@ import {
 
 export { GOALS_DIR };
 export const RECOVERY_BACKUP_DIR = ".pi/goals/.recovery-backup";
-export const RECOVERY_LEDGER_PENDING_DIR = ".pi/goals/.recovery-ledger-pending";
+export { RECOVERY_LEDGER_PENDING_DIR };
 const MAX_RECOVERY_LEDGER_MARKER_BYTES = 64 * 1024;
 
 interface MalformedGoalFileEntry {
@@ -98,17 +101,21 @@ interface OrphanedSnapshotEntry {
 export interface CompletedActiveGoalEntry {
 	goalId: string;
 	activePath: string;
+	identity: {dev: number; ino: number};
+	sha256: string;
 }
 
 export interface PendingRecoveryLedgerEntry {
 	fileName: string;
 	goalId: string;
+	activePath?: string;
 	archivePath: string;
 	archiveSha256: string;
 	backupPath: string;
 	sourceSha256: string;
 	completedAt: string;
 	archivedAt: string;
+	createdAt?: string;
 }
 
 interface RecoveryReport {
@@ -173,9 +180,6 @@ function pendingLedgerDir(ctx: GoalFileContext): string {
 	return goalStoragePath(ctx, RECOVERY_LEDGER_PENDING_DIR);
 }
 
-function pendingLedgerFileName(goalId: string): string {
-	return `${createHash("sha256").update(goalId).digest("hex")}.json`;
-}
 
 function sha256(bytes: Buffer | string): string {
 	return createHash("sha256").update(bytes).digest("hex");
@@ -237,6 +241,8 @@ function readPendingRecoveryLedgerMarker(ctx: GoalFileContext, fileName: string)
 		|| !/^[a-f0-9]{64}$/.test(value.sourceSha256)
 		|| typeof value.completedAt !== "string"
 		|| typeof value.archivedAt !== "string"
+		|| (value.createdAt !== undefined && typeof value.createdAt !== "string")
+		|| (value.activePath !== undefined && (typeof value.activePath !== "string" || !isSafeActivePath(ctx, value.activePath)))
 		|| pendingLedgerFileName(value.goalId) !== fileName
 		|| !isSafeArchivedPath(ctx, value.archivePath)
 	) throw new Error(`Malformed recovery-ledger marker ${fileName}.`);
@@ -245,12 +251,14 @@ function readPendingRecoveryLedgerMarker(ctx: GoalFileContext, fileName: string)
 		entry: {
 			fileName,
 			goalId: value.goalId,
+			...(typeof value.activePath === "string" ? {activePath: value.activePath} : {}),
 			archivePath: value.archivePath,
 			archiveSha256: value.archiveSha256,
 			backupPath: value.backupPath,
 			sourceSha256: value.sourceSha256,
 			completedAt: value.completedAt,
 			archivedAt: value.archivedAt,
+			...(typeof value.createdAt === "string" ? {createdAt: value.createdAt} : {}),
 		},
 		filePath,
 		bytes: file.bytes,
@@ -281,6 +289,10 @@ function scanPendingRecoveryLedger(ctx: GoalFileContext): PendingRecoveryLedgerE
  * and the ledger backfill can be completed later. An existing marker for the
  * goal is reused only when it describes this exact record.
  */
+function normalizeRecoveryRecord(current: GoalRecord, entry: PendingRecoveryLedgerEntry): GoalRecord {
+	return {...current, updatedAt: entry.completedAt, ...(legacyReceipt(current) && entry.createdAt ? {createdAt: entry.createdAt} : {})};
+}
+
 function preparePendingRecoveryLedger(
 	ctx: GoalFileContext,
 	current: GoalRecord,
@@ -295,10 +307,11 @@ function preparePendingRecoveryLedger(
 	ensureGoalStorageDirectory(ctx, RECOVERY_LEDGER_PENDING_DIR);
 	try {
 		const existing = readPendingRecoveryLedgerMarker(ctx, fileName).entry;
-		const expectedDigest = sha256(serializeGoalFile(recoveredArchivedGoal(ctx, current, existing.archivedAt, existing.archivePath)));
+		const normalized = normalizeRecoveryRecord(current, existing);
+		const expectedDigest = sha256(serializeGoalFile(recoveredArchivedGoal(ctx, normalized, existing.archivedAt, existing.archivePath)));
 		if (
 			existing.goalId !== goalId
-			|| existing.completedAt !== completedAt
+			|| (existing.activePath !== undefined && existing.activePath !== current.activePath)
 			|| existing.sourceSha256 !== sourceSha256
 			|| existing.archiveSha256 !== expectedDigest
 		) {
@@ -308,16 +321,24 @@ function preparePendingRecoveryLedger(
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
-	const archivePath = archivedPathForGoal(ctx, current);
+	// Keep recovery publication distinct from the normal archive name, even
+	// if another writer publishes that name after this marker is prepared.
+	const preferredArchivePath = archivedPathForGoal(ctx, current);
+	const suffix = `_recovery_${sourceSha256.slice(0, 16)}`;
+	const archivePath = preferredArchivePath.endsWith(".md")
+		? `${preferredArchivePath.slice(0, -3)}${suffix}.md`
+		: `${preferredArchivePath}${suffix}`;
 	const entry: PendingRecoveryLedgerEntry = {
 		fileName,
 		goalId,
+		activePath: current.activePath,
 		archivePath,
 		archiveSha256: sha256(serializeGoalFile(recoveredArchivedGoal(ctx, current, archivedAt, archivePath))),
 		backupPath: recoveryBackupRelativePath(ctx, backupPath),
 		sourceSha256,
 		completedAt,
 		archivedAt,
+		createdAt: current.createdAt,
 	};
 	atomicWriteRegularFile(ctx.cwd, path.join(pendingLedgerDir(ctx), fileName), Buffer.from(JSON.stringify(entry), "utf8"), { replace: false });
 	return readPendingRecoveryLedgerMarker(ctx, fileName).entry;
@@ -328,12 +349,15 @@ function resumeRecoveryClaim(
 	ctx: GoalFileContext,
 	entry: PendingRecoveryLedgerEntry,
 ): { current: GoalRecord; claim: RecoveryGoalFileClaim } {
+	return withPoolMutation(ctx, () => {
 	const backupPath = resolveRecoveryBackupPath(ctx, entry.backupPath);
 	const snapshot = readGoalFileSnapshotChecked(ctx, backupPath);
 	if (sha256(snapshot.bytes) !== entry.sourceSha256) {
 		throw new Error(`Recovery backup for ${entry.goalId} no longer matches its pending marker.`);
 	}
-	const current = snapshot.goal;
+	const parsed = snapshot.goal;
+	const path = entry.activePath ?? parsed?.activePath;
+	const current = parsed ? {...normalizeRecoveryRecord(parsed, entry), activePath: path} : null;
 	if (
 		!current
 		|| current.id !== entry.goalId
@@ -348,6 +372,9 @@ function resumeRecoveryClaim(
 		// The active name may still be a second link to the backup inode.
 		const active = readGoalFileSnapshotChecked(ctx, sourcePath);
 		if (!sameRegularFile(active.identity, snapshot.identity) || !active.bytes.equals(snapshot.bytes)) {
+			const successor = active.goal;
+			if (successor && successor.id === current.id && !legacyReceipt(successor) && successor.createdAt !== current.createdAt)
+				return {current, claim: {sourcePath, backupPath, snapshot}};
 			throw new Error(`A successor owns the active path for ${entry.goalId}.`);
 		}
 		const duplicate = claimRegularFile(ctx.cwd, sourcePath, MAX_CHECKED_GOAL_FILE_BYTES, "recovery-resume");
@@ -364,6 +391,8 @@ function resumeRecoveryClaim(
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	return { current, claim: { sourcePath, backupPath, snapshot } };
+
+	});
 }
 
 /** Scan the goals dir for active_goal files that fail to parse or cannot be read safely. */
@@ -390,13 +419,13 @@ function scanCompletedActiveGoals(ctx: GoalFileContext): CompletedActiveGoalEntr
 		if (!/^active_goal_.*\.md$/.test(name)) continue;
 		const activePath = path.posix.join(GOALS_DIR, name);
 		if (!isSafeActivePath(ctx, activePath)) continue;
-		let parsed: GoalRecord | null;
 		try {
-			parsed = parseGoalFileChecked(ctx, path.join(root, name));
+			const snapshot = readGoalFileSnapshotChecked(ctx, path.join(root, name));
+			if (snapshot.goal?.status === "complete") out.push({goalId: snapshot.goal.id, activePath,
+				identity: {dev: snapshot.identity.dev, ino: snapshot.identity.ino}, sha256: sha256(snapshot.bytes)});
 		} catch {
 			continue; // reported as malformed
 		}
-		if (parsed?.status === "complete") out.push({ goalId: parsed.id, activePath });
 	}
 	return out;
 }
@@ -498,6 +527,81 @@ function hasRepairableIssues(report: RecoveryReport): boolean {
 		|| report.pendingRecoveryLedger.length > 0;
 }
 
+/** Finish only a published archive, with the caller holding the marker owner's lock. */
+function finishPublishedArchive(ctx: GoalFileContext, marker: PendingRecoveryLedgerSnapshot,
+	snapshot: ReturnType<typeof readGoalFileSnapshotChecked>, backupDir: string, stage: (value: string) => void): void {
+	const {entry} = marker;
+	const archived = snapshot.goal;
+	if (!archived || archived.id !== entry.goalId || archived.status !== "complete" ||
+		archived.archivedPath !== entry.archivePath || sha256(snapshot.bytes) !== entry.archiveSha256)
+		throw new Error(`Pending recovery ledger for ${entry.goalId} has no matching archived goal.`);
+
+	const facts = readGoalLedgerForGoal(ctx, entry.goalId, {maxEvents: 1});
+	const events: GoalLedgerEvent[] = [];
+	if (facts.completedArchivePath !== entry.archivePath) events.push({type: "goal_completed", goalId: entry.goalId, archivePath: entry.archivePath, at: entry.completedAt});
+	if (facts.archivedArchivePath !== entry.archivePath) events.push({type: "goal_archived", goalId: entry.goalId, archivePath: entry.archivePath, at: entry.archivedAt});
+	stage("append");
+	const ledger = appendRecoveryLedgerEvents(ctx, events);
+	if (!ledger.ok) throw ledger.error;
+	stage("backup");
+	const backup = path.join(backupDir, `pending-${entry.fileName}`);
+	try { atomicWriteRegularFile(ctx.cwd, backup, marker.bytes, {replace: false}); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST" ||
+			!marker.bytes.equals(readRegularFile(ctx.cwd, backup, MAX_RECOVERY_LEDGER_MARKER_BYTES).bytes)) throw error;
+	}
+	stage("remove_marker");
+	const claim = claimRegularFile(ctx.cwd, marker.filePath, MAX_RECOVERY_LEDGER_MARKER_BYTES, "recovery-ledger");
+	if (!sameRegularFile(marker.identity, claim.file) || !marker.bytes.equals(claim.file.bytes)) {
+		try { restoreClaimedRegularFile(ctx.cwd, marker.filePath, claim); } catch { /* preserve claim rather than overwrite a successor */ }
+		throw new Error(`Recovery-ledger marker for ${entry.goalId} changed before removal.`);
+	}
+	discardClaimedRegularFile(ctx.cwd, claim);
+}
+
+/** Caller holds the owner lock. A marker for another incarnation must not gate this archive. */
+export function finishUsageArchiveRecovery(ctx: GoalFileContext, owner: GoalRecord, _hints: (string | undefined)[]): GoalRecord {
+	const marker = readPendingRecoveryLedgerMarker(ctx, pendingLedgerFileName(owner.id));
+	const entry = marker.entry;
+	let archived: GoalRecord | null = null;
+	try {
+		const snapshot = readGoalFileSnapshotChecked(ctx, resolveGoalPath(ctx, ARCHIVED_GOALS_DIR, entry.archivePath));
+		if (!snapshot.goal || snapshot.goal.id !== owner.id || snapshot.goal.createdAt !== owner.createdAt || sha256(snapshot.bytes) !== entry.archiveSha256)
+			throw new Error("Recovery archive does not match its pending marker and owner.");
+		archived = snapshot.goal;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	if (!archived?.archivedPath) {
+		if (entry.createdAt !== owner.createdAt || !isSafeActivePath(ctx, owner.activePath)) throw new Error("Recovery marker does not belong to the pending usage owner.");
+		let current: GoalRecord, claim: RecoveryGoalFileClaim;
+		try {
+			const resumed = resumeRecoveryClaim(ctx, entry);
+			current = resumed.current;
+			claim = resumed.claim;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const snapshot = readGoalFileSnapshotChecked(ctx, resolveGoalPath(ctx, GOALS_DIR, owner.activePath));
+			const parsed = snapshot.goal;
+			if (!parsed) throw new Error("Pending recovery source is not a valid goal.");
+			current = {...normalizeRecoveryRecord(parsed, entry), activePath: entry.activePath ?? owner.activePath};
+			if (!current || current.id !== owner.id || current.createdAt !== owner.createdAt || current.status !== "complete" ||
+				current.activePath !== owner.activePath || sha256(snapshot.bytes) !== entry.sourceSha256 ||
+				sha256(serializeGoalFile(recoveredArchivedGoal(ctx, current, entry.archivedAt, entry.archivePath))) !== entry.archiveSha256)
+				throw new Error("Pending recovery source no longer matches the confirmed owner.");
+			claim = claimGoalFileForRecovery(ctx, current, snapshot, resolveRecoveryBackupPath(ctx, entry.backupPath));
+		}
+		archived = archiveClaimedGoalFile(ctx, current, claim, entry.archivedAt, entry.archivePath);
+		if (!archived?.archivedPath) throw new Error("Pending usage has no matching published archive.");
+	}
+	const target = resolveGoalPath(ctx, ARCHIVED_GOALS_DIR, archived.archivedPath);
+	if (target === resolveGoalPath(ctx, ARCHIVED_GOALS_DIR, marker.entry.archivePath)) {
+		const snapshot = readGoalFileSnapshotChecked(ctx, target);
+		if (snapshot.goal?.createdAt !== owner.createdAt) throw new Error("Recovery archive is not the pending usage owner.");
+		finishPublishedArchive(ctx, marker, snapshot, path.dirname(resolveRecoveryBackupPath(ctx, marker.entry.backupPath)), () => {});
+	}
+	return archived;
+}
 /**
  * Apply the safe repair operations with confirmation + backup.
  *
@@ -509,6 +613,14 @@ function hasRepairableIssues(report: RecoveryReport): boolean {
  * (backed up then rewritten from a fresh scan). Every failure is returned
  * with its operation and stage. When `confirm` rejects, nothing is touched.
  */
+/** Keep ownership in this operation until a transient release failure clears. */
+async function retryRecoveryLockRelease(lock: Parameters<typeof withGoalLock>[0]): Promise<void> {
+	for (let delay = 25; ; delay = Math.min(1000, delay * 2)) {
+		try { lock.release(); return; }
+		catch { await new Promise(resolve => setTimeout(resolve, delay)); }
+	}
+}
+
 export async function runRecoveryRepair(
 	ctx: GoalFileContext,
 	report: RecoveryReport,
@@ -561,13 +673,15 @@ export async function runRecoveryRepair(
 			fail("archive_completed_goal", "lock", completed.goalId, error);
 			continue;
 		}
+		let releaseFailed = false;
 		withGoalLock(lock, () => {
 			let stage = "validate";
 			try {
 				if (!isSafeActivePath(ctx, completed.activePath)) throw new Error("active path is unsafe");
 				const snapshot = readGoalFileSnapshotChecked(ctx, resolveGoalPath(ctx, GOALS_DIR, completed.activePath));
-				const current = snapshot.goal;
-				if (!current || current.id !== completed.goalId || current.status !== "complete" || current.activePath !== completed.activePath) {
+				const current = snapshot.goal && {...snapshot.goal, activePath: completed.activePath};
+				if (!current || current.id !== completed.goalId || current.status !== "complete" ||
+					!sameRegularFile(snapshot.identity, completed.identity) || sha256(snapshot.bytes) !== completed.sha256) {
 					throw new Error("completed goal no longer matches the recovery report");
 				}
 				const pending = preparePendingRecoveryLedger(
@@ -579,7 +693,7 @@ export async function runRecoveryRepair(
 				);
 				stage = "backup";
 				let claim: RecoveryGoalFileClaim;
-				let claimed = current;
+				let claimed: GoalRecord = normalizeRecoveryRecord(current, pending);
 				try {
 					const resumed = resumeRecoveryClaim(ctx, pending);
 					claim = resumed.claim;
@@ -598,7 +712,8 @@ export async function runRecoveryRepair(
 			} catch (error) {
 				fail("archive_completed_goal", stage, completed.goalId, error);
 			}
-		}, (error) => fail("archive_completed_goal", "release", completed.goalId, error));
+		}, (error) => {releaseFailed = true; fail("archive_completed_goal", "release", completed.goalId, error);});
+		if (releaseFailed) await retryRecoveryLockRelease(lock);
 	}
 
 	for (const pending of pendingLedger.values()) {
@@ -609,6 +724,7 @@ export async function runRecoveryRepair(
 			fail("append_recovery_ledger", "lock", pending.goalId, error);
 			continue;
 		}
+		let releaseFailed = false;
 		withGoalLock(lock, () => {
 			let stage = "read";
 			try {
@@ -626,45 +742,13 @@ export async function runRecoveryRepair(
 					applied.push(`archived recovered completed goal ${entry.goalId}`);
 					archiveSnapshot = readGoalFileSnapshotChecked(ctx, archiveFile);
 				}
-				const archived = archiveSnapshot.goal;
-				if (
-					!archived
-					|| archived.id !== entry.goalId
-					|| archived.status !== "complete"
-					|| archived.archivedPath !== entry.archivePath
-					|| sha256(archiveSnapshot.bytes) !== entry.archiveSha256
-				) throw new Error(`Pending recovery ledger for ${entry.goalId} has no matching archived goal.`);
-
-				const facts = readGoalLedgerForGoal(ctx, entry.goalId, { maxEvents: 1 });
-				const events: GoalLedgerEvent[] = [];
-				// Completion is a lifecycle fact; historical completion events may be
-				// pathless, so an existing one is never duplicated.
-				if (facts.completedAt === undefined) events.push({ type: "goal_completed", goalId: entry.goalId, archivePath: entry.archivePath, at: entry.completedAt });
-				if (facts.archivedArchivePath !== entry.archivePath) events.push({ type: "goal_archived", goalId: entry.goalId, archivePath: entry.archivePath, at: entry.archivedAt });
-				stage = "append";
-				const ledger = appendRecoveryLedgerEvents(ctx, events);
-				if (!ledger.ok) {
-					fail("append_recovery_ledger", stage, entry.goalId, ledger.error);
-					return;
-				}
-				stage = "backup";
-				fs.writeFileSync(path.join(backupDir, `pending-${entry.fileName}`), marker.bytes, { flag: "wx" });
-				stage = "remove_marker";
-				const claim = claimRegularFile(ctx.cwd, marker.filePath, MAX_RECOVERY_LEDGER_MARKER_BYTES, "recovery-ledger");
-				if (!sameRegularFile(marker.identity, claim.file) || !marker.bytes.equals(claim.file.bytes)) {
-					try {
-						restoreClaimedRegularFile(ctx.cwd, marker.filePath, claim);
-					} catch {
-						// Preserve the private claim and never overwrite a successor marker.
-					}
-					throw new Error(`Recovery-ledger marker for ${entry.goalId} changed before removal.`);
-				}
-				discardClaimedRegularFile(ctx.cwd, claim);
+				finishPublishedArchive(ctx, marker, archiveSnapshot, backupDir, value => { stage = value; });
 				applied.push(`reconciled recovery ledger for ${entry.goalId}`);
 			} catch (error) {
 				fail("append_recovery_ledger", stage, pending.goalId, error);
 			}
-		}, (error) => fail("append_recovery_ledger", "release", pending.goalId, error));
+		}, (error) => {releaseFailed = true; fail("append_recovery_ledger", "release", pending.goalId, error);});
+		if (releaseFailed) await retryRecoveryLockRelease(lock);
 	}
 
 	if (report.orphanedSnapshotGoals.length > 0) {
@@ -678,7 +762,7 @@ export async function runRecoveryRepair(
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			}
 			stage = "refresh";
-			refreshActiveGoalPoolSnapshot(ctx);
+			if (!refreshActiveGoalPoolSnapshot(ctx)) throw new Error("Pool snapshot could not be safely refreshed; retry after storage is stable.");
 			applied.push(tn(report.orphanedSnapshotGoals.length, { one: "refreshed pool snapshot ({n} orphaned entry dropped)", other: "refreshed pool snapshot ({n} orphaned entries dropped)" }));
 		} catch (error) {
 			fail("refresh_pool_snapshot", stage, snapshotPath, error);
@@ -725,4 +809,33 @@ export function formatRecoveryReport(report: RecoveryReport, commands?: GoalComm
 			: t("Enable a recovery command in /goal-settings controls to repair these files (confirmation + backup required)."));
 	}
 	return lines.join("\n");
+}
+
+export async function confirmRecoveryRepair(ctx: ExtensionContext, report: RecoveryReport): Promise<void> {
+	const result = await runRecoveryRepair(ctx, report, async () => {
+		const gates = report.abandonedGates.length > 0 ? ` ${report.abandonedGates.length} abandoned lock gate(s) stay for removal by hand.` : "";
+		const confirmed = await ctx.ui.confirm(t("Archive {completed} stranded completed goal(s), backfill {pending} pending ledger record(s), remove {locks} stale lock(s), and refresh the pool snapshot?{gates}", { completed: report.completedActiveGoals.length, pending: report.pendingRecoveryLedger.length, locks: report.staleLocks.length, gates }), t("Files are backed up to .pi/goals/.recovery-backup first."));
+		return confirmed === true;
+	});
+	if (result.confirmed) {
+		const lines = [
+			result.applied.length + result.failures.length > 0
+				? `goal-recovery repair: ${result.applied.length} operation(s) applied, ${result.failures.length} failed.`
+				: "goal-recovery repair: nothing to repair.",
+			...result.applied.map((applied) => `  - applied: ${applied}`),
+			...result.failures.map((failure) => `  - failed: ${failure.operation}/${failure.stage} ${failure.target} — ${failure.message}`),
+			...(result.backupDir ? [`Backup: ${result.backupDir}`] : []),
+		];
+		ctx.ui.notify(lines.join("\n"), result.failures.length > 0 ? "warning" : "info");
+	} else {
+		ctx.ui.notify(t("goal-recovery repair: cancelled — nothing changed."), "info");
+	}
+}
+
+/** Show the read-only report; checkpoint repair is an offline CLI operation. */
+export async function showRecoveryReport(ctx: ExtensionContext, report: RecoveryReport, commands: GoalCommands | undefined, sessionFile: string | undefined): Promise<void> {
+	const { formatCheckpointHealthReport, readSessionCheckpointHealth } = await import("./goal-session-health.ts");
+	const health = sessionFile ? readSessionCheckpointHealth(sessionFile) : null;
+	const checkpoint = health && health.total > 0 ? `\n\n${formatCheckpointHealthReport(health, sessionFile)}` : "";
+	ctx.ui.notify(formatRecoveryReport(report, commands) + checkpoint, report.healthy && (health?.legacyFull ?? 0) === 0 ? "info" : "warning");
 }

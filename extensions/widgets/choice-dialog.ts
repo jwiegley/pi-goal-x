@@ -6,7 +6,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { goalDialogControls } from "../goal-dialog-controls.ts";
+import { goalDialogControls, pendingDialog } from "../goal-dialog-controls.ts";
 import { truncateToWidth } from "./text-cache.ts";
 import { t } from "../i18n/index.ts";
 
@@ -30,12 +30,13 @@ interface ChoiceDialog<T> {
 }
 
 /** Resolves undefined when the host cannot show a custom component. */
-export async function showChoiceDialog<T>(ctx: ExtensionContext, dialog: ChoiceDialog<T>): Promise<T | undefined> {
+export async function showChoiceDialog<T>(ctx: ExtensionContext, dialog: ChoiceDialog<T>, signal?: AbortSignal): Promise<T | undefined> {
+	if (signal?.aborted) return dialog.cancelValue;
 	const controls = goalDialogControls(typeof ctx.cwd === "string" ? ctx.cwd : process.cwd());
-	return await ctx.ui.custom<T | undefined>(
+	return pendingDialog(signal, dialog.cancelValue, () => ctx.ui.custom<T | undefined>(
 		(tui: TUI, theme: Theme, _keybindings: unknown, done: (result: T | undefined) => void): Component => {
 			// Some web hosts invoke the factory with a render callback in place of a TUI.
-			if (!tui || typeof tui.getShowHardwareCursor !== "function" || typeof tui.setShowHardwareCursor !== "function" || typeof tui.requestRender !== "function") {
+			if (signal?.aborted || !tui || typeof tui.getShowHardwareCursor !== "function" || typeof tui.setShowHardwareCursor !== "function" || typeof tui.requestRender !== "function") {
 				done(undefined);
 				return { render: () => [], invalidate: () => {} };
 			}
@@ -45,14 +46,30 @@ export async function showChoiceDialog<T>(ctx: ExtensionContext, dialog: ChoiceD
 			// write output that snaps a scrolled-up user back to the terminal bottom.
 			ctx.ui.setWorkingVisible(false);
 
+			let closed = false, restored = false;
+			const restore = () => {
+				if (restored) return;
+				restored = true;
+				tui.setShowHardwareCursor(wasHardwareCursorShown);
+				ctx.ui.setWorkingVisible(true);
+			};
+			const finish = (value: T) => {
+				if (closed) return;
+				closed = true;
+				signal?.removeEventListener("abort", cancel);
+				restore();
+				done(value);
+			};
+			const cancel = () => finish(dialog.cancelValue);
 			let selectedIndex = dialog.initialIndex;
 			const accent = (s: string) => theme.fg("accent", s);
 			const dim = (s: string) => theme.fg("dim", s);
 
 			const component: Component & { dispose(): void } = {
 				dispose() {
-					tui.setShowHardwareCursor(wasHardwareCursorShown);
-					ctx.ui.setWorkingVisible(true);
+					closed = true;
+					signal?.removeEventListener("abort", cancel);
+					restore();
 				},
 				invalidate() {},
 				render(width: number): string[] {
@@ -84,16 +101,18 @@ export async function showChoiceDialog<T>(ctx: ExtensionContext, dialog: ChoiceD
 						selectedIndex = (selectedIndex + 1) % count;
 						tui.requestRender();
 					} else if (controls.matches(data, "confirm")) {
-						done(dialog.options[selectedIndex]!.value);
+						finish(dialog.options[selectedIndex]!.value);
 					} else if (controls.matches(data, "cancel")) {
-						done(dialog.cancelValue);
+						cancel();
 					}
 				},
 			};
+			if (signal?.aborted) cancel();
+			else signal?.addEventListener("abort", cancel, {once: true});
 			return component;
 		},
 		{ overlay: true, overlayOptions: { anchor: "center", width: "70%", minWidth: 50, maxHeight: dialog.maxHeight } },
-	);
+	));
 }
 
 /** One bordered line: exactly innerWidth visible chars between ││. */

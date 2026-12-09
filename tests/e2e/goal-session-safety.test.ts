@@ -9,7 +9,7 @@ const worker = fileURLToPath(new URL("../support/session-safety-worker.mjs", imp
 // Each mode runs its own worker and temp directory, so run a few at once.
 // child-fork waits longest, so it starts first.
 describe("real SDK: goal session safety", { concurrency: 4 }, () => {
-	for (const mode of ["child-fork", "approve", "reject", "skip", "abort", "error", "stale-reload", "history-completions", "history-responses", "child-fresh", "child-resume", "child-nested"]) {
+	for (const mode of ["child-fork", "queued-follow-up", "queued-chat-after-pause", "auto-compact", "pre-run-compact", "legacy-compact-locked", "legacy-compact-open", "failed-split-compact", "repeat-compact", "published-compact-reload", "published-compact-quit", "approve", "reject", "skip", "explicit-interrupt", "auditor-abort", "error", "verify-reload", "task-reload", "questionnaire-reload", "proposal-reload", "stale-reload", "history-completions", "history-responses", "child-fresh", "child-resume", "child-nested"]) {
 		test(`real SDK: goal session safety (${mode})`, { timeout: 30_000 }, async () => {
 			const child = mode.startsWith("child-");
 			const { stdout } = await run(process.execPath, ["--experimental-strip-types", worker, mode], {

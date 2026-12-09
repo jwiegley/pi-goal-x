@@ -1,5 +1,6 @@
 import { commandHint, commandInstructions } from "./goal-controls.ts";
 import { randomUUID } from "node:crypto";
+import { enterToolModal, type ToolModalAccess } from "./goal-dialog-controls.ts";
 import { defineTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { extractVerificationContract, sisyphusObjectiveSufficient } from "./goal-contract.ts";
@@ -12,14 +13,13 @@ import { buildGoalCreatedReport, formatGoalBudget } from "./goal-policy.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
 import type { GoalQuestionnaireQuestion, ProposalDecision } from "./goal-questionnaire.ts";
 import { currentTaskIdIsPending, nowIso, validateTokenBudgetInput, type GoalRecord, type GoalTaskList } from "./goal-record.ts";
-import type { GoalLedgerEvent } from "./goal-ledger.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
 import { trustVerifyCommand } from "./goal-verify-command.ts";
 import type {
 	GoalClockReset,
 	GoalDiskSync,
 	GoalFocusedGoalAccess,
 	GoalLoadedCommands,
-	GoalModalAccess,
 	GoalOperationGuard,
 	GoalRecordWriter,
 	GoalUiRefresh,
@@ -36,7 +36,7 @@ import type {
 type DraftingToolsCore = HostSlice<"registerTool" | "appendEntry"> &
 	GoalFocusedGoalAccess &
 	GoalOperationGuard &
-	GoalModalAccess &
+	ToolModalAccess &
 	GoalUiRefresh &
 	GoalDiskSync &
 	GoalLoadedCommands &
@@ -164,7 +164,7 @@ async function applyGoalTweak(core: DraftingToolsCore, ctx: ExtensionContext, pr
 	const reply = (text: string) => goalTextResult(text, core.state.goal);
 	const finalFlushError = core.goalService.flushForAudit(ctx);
 	core.reconcileFocusedGoalFromDisk(ctx);
-	if (finalFlushError || core.goalService.isTurnBuffered() || !core.state.isTokenCurrent(token) || core.state.goal?.revision !== proposalRevision || core.state.goal?.status === "complete") {
+	if (finalFlushError || core.goalService.isTurnBuffered() || !core.state.isTokenCurrent(token) || core.state.goal?.createdAt !== target.createdAt || core.state.goal?.revision !== proposalRevision || core.state.goal?.status === "complete") {
 		return reply("Goal tweak was not applied: the goal changed during confirmation. Review and propose again.");
 	}
 	const now = nowIso();
@@ -178,7 +178,6 @@ async function applyGoalTweak(core: DraftingToolsCore, ctx: ExtensionContext, pr
 	// is set when the goal actually transitions out of paused/blocked so the
 	// post-apply glue can resume accounting, continuation, and the ledger event.
 	let resumed = false;
-	trustVerifyCommand(ctx.cwd, proposal.verificationContract);
 	const result = core.goalService.apply(ctx, {
 		reconcile: false, focusToken: token, refreshFromDisk: true,
 		mutate: (goal) => {
@@ -220,6 +219,7 @@ async function applyGoalTweak(core: DraftingToolsCore, ctx: ExtensionContext, pr
 		ledger: (written) => tweakLedgerEvents(target, written, proposal.taskList),
 	});
 	if (!result.ok) return reply("Goal tweak was not applied: " + result.message);
+	trustVerifyCommand(ctx.cwd, proposal.verificationContract);
 	if (resumed) {
 		try {
 			core.goalService.appendEvents(ctx, [{ type: "goal_resumed", goalId: result.goal.id, reason: "tweak", at: nowIso() }]);
@@ -237,7 +237,7 @@ async function applyGoalTweak(core: DraftingToolsCore, ctx: ExtensionContext, pr
 	if (resumed) {
 		// Resume glue mirrors replaceGoal: restart accounting and queue the
 		// auto-continuation so the revived goal keeps going.
-		core.progress.begin();
+		core.progress.begin(ctx);
 		const scheduling = core.scheduler.declare(ctx, {kind: "ready"});
 		if (!scheduling.terminate) schedulingNote = "\n" + scheduling.content.filter(item => item.type === "text").map(item => item.text).join("\n");
 		core.scheduler.schedule(ctx);
@@ -251,7 +251,7 @@ async function applyGoalTweak(core: DraftingToolsCore, ctx: ExtensionContext, pr
 function registerQuestionnaireTool(core: DraftingToolsCore): void {
 	core.pi.registerTool(defineTool({
 		...QUESTIONNAIRE_TOOL,
-		async execute(_id, params, _signal, _update, ctx) {
+		async execute(_id, params, signal, _update, ctx) {
 			const reply = (text: string) => goalTextResult(text, core.state.goal);
 			if (!activeDraft(core)) return reply(commandInstructions("No guided goal draft is active. Ask the user to run /goal or /sisyphus.", core.loadedCommands));
 			const { DIALOG_UNAVAILABLE_HINT, formatQuestionnaireAnswers, runGoalQuestionnaire } = await loadQuestionnaire();
@@ -263,10 +263,11 @@ function registerQuestionnaireTool(core: DraftingToolsCore): void {
 				recommended: q.recommended,
 				allowCustom: q.allow_custom,
 			}));
-			core.state.enterModal();
+			const modal = enterToolModal(core, signal);
+			signal = modal.signal;
 			try {
-				const result = await runGoalQuestionnaire(ctx, questions);
-				if (!result.cancelled) {
+				const result = await runGoalQuestionnaire(ctx, questions, undefined, signal);
+				if (!result.cancelled && !signal?.aborted) {
 					const active = activeDraft(core);
 					if (active) active.questionnaireEcho = formatQuestionnaireAnswers(result); // E5
 				}
@@ -275,7 +276,7 @@ function registerQuestionnaireTool(core: DraftingToolsCore): void {
 			} catch (error) {
 				return reply(`Goal drafting dialog failed: ${error instanceof Error ? error.message : String(error)}. Drafting remains active; ask in chat instead of retrying the dialog.`);
 			} finally {
-				core.state.exitModal();
+				modal.release();
 			}
 		},
 	}));
@@ -324,7 +325,7 @@ function registerProposeTool(core: DraftingToolsCore): void {
 	lateRender.proposalCall = (args, theme) => renderProposalCall(core, args, theme);
 	core.pi.registerTool(defineTool({
 		...PROPOSE_DRAFT_TOOL,
-		async execute(_id, params, _signal, _update, ctx) {
+		async execute(_id, params, signal, _update, ctx) {
 			const reply = (text: string) => goalTextResult(text, core.state.goal);
 			const draft = activeDraft(core);
 			if (!draft) return reply(commandInstructions("No guided goal draft is active. Do not create a goal without the user starting /goal or /sisyphus.", core.loadedCommands));
@@ -354,15 +355,17 @@ function registerProposeTool(core: DraftingToolsCore): void {
 			if (shouldAutoConfirmProposal({ hasUI: ctx.hasUI, autoConfirmEnv: process.env.PI_GOAL_AUTO_CONFIRM })) {
 				confirmation = { decision: "confirm" as const, auditorEnabled: draft.auditorEnabled, unavailable: false };
 			} else {
-				core.state.enterModal();
+				const modal = enterToolModal(core, signal);
+				signal = modal.signal;
 				try {
-					confirmation = await showProposalDialog(ctx, proposalText(draft, objective, params.auto_continue !== false, taskResult.value, target ?? undefined, params.token_budget), draft.mode === "sisyphus" ? "sisyphus" : "goal", draft.auditorEnabled);
+					confirmation = await showProposalDialog(ctx, proposalText(draft, objective, params.auto_continue !== false, taskResult.value, target ?? undefined, params.token_budget), draft.mode === "sisyphus" ? "sisyphus" : "goal", draft.auditorEnabled, signal);
 				} catch (error) {
 					return reply(`${proposalDialogFailureMessage(error)} Do not retry the dialog until the host issue is resolved.`);
 				} finally {
-					core.state.exitModal();
+					modal.release();
 				}
 			}
+			if (signal?.aborted) return reply("Proposal interrupted; no changes saved.");
 			const settings = loadGoalSettings(ctx.cwd);
 			const extracted = settings.disableContracts ? { objective, verificationContract: undefined } : extractVerificationContract(objective);
 			// The durable proposal summary is part of the transcript for EVERY

@@ -43,7 +43,7 @@ export interface GoalLoadedCommands {
 }
 
 export interface GoalCommandInvoker {
-	invokeGoalCommand?: (id: GoalCommandId, args: string, ctx: ExtensionContext) => Promise<void>;
+	invokeGoalCommand?: (id: GoalCommandId, args: string, ctx: ExtensionContext) => Promise<void | boolean>;
 }
 
 /** Loads the tools that are not loaded at start, the drafting tools too. A draft loads them before the agent can call one, so the call shows in full. */
@@ -75,7 +75,7 @@ export interface GoalContinuationControl {
 	isActionableContinuationGoal(goalId: string | null | undefined): goalId is string;
 	/** Start accounting for the focused goal and schedule its next continuation. */
 	armFocusedContinuation(ctx: ExtensionContext): void;
-	pauseActiveGoal(ctx: ExtensionContext): void;
+	pauseActiveGoal(ctx: ExtensionContext): boolean;
 }
 
 /** Settings changes that add or remove the task tools. */
@@ -85,7 +85,7 @@ export interface GoalToolProfile {
 
 /** Handles the session owner and terminal-input hook share across events. */
 export interface GoalSessionHandles {
-	sessionOwner: object | null;
+	sessionOwner: {ctx: ExtensionContext; lifetime: AbortController; verifiers: Set<Promise<void>>} | null;
 	terminalInputUnsubscribe: (() => void) | null;
 	/** Stops answering host RPC requests. Set while a session is open. */
 	rpcUnsubscribe: (() => void) | null;

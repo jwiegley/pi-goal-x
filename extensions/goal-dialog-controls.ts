@@ -30,3 +30,26 @@ export function goalDialogControls(cwd: string) {
 		pagingHint: () => `${hint("pageUp")}/${hint("pageDown")}`.replaceAll("PageUp", "PgUp").replaceAll("PageDown", "PgDn"),
 	};
 }
+
+export type ToolModalAccess = import("./goal-core-types.ts").GoalModalAccess & Pick<import("./goal-core-types.ts").GoalSessionHandles, "sessionOwner">;
+
+export function enterToolModal(core: ToolModalAccess, parent?: AbortSignal) {
+	const owner = core.sessionOwner;
+	const lifetime = owner?.lifetime.signal ?? AbortSignal.abort();
+	core.state.enterModal();
+	return {
+		signal: parent ? AbortSignal.any([parent, lifetime]) : lifetime,
+		release() { if (owner === core.sessionOwner) core.state.exitModal(); },
+	};
+}
+
+/** Start the host synchronously, but don't require it to mount a component to cancel. */
+export async function pendingDialog<T>(signal: AbortSignal | undefined, cancelled: T, open: () => Promise<T>): Promise<T> {
+	if (!signal) return open();
+	if (signal.aborted) return cancelled;
+	let abort!: () => void;
+	const interrupted = new Promise<T>(resolve => { abort = () => resolve(cancelled); });
+	signal.addEventListener("abort", abort, {once: true});
+	try { return await Promise.race([open(), interrupted]); }
+	finally { signal.removeEventListener("abort", abort); }
+}

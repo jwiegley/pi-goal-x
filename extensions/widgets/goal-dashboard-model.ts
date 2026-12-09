@@ -15,7 +15,7 @@ import { taskIndex } from "../goal-task-index.ts";
 import { displayObjectiveTitle, displayStatusLabel, formatDuration } from "../goal-display.ts";
 import { t } from "../i18n/index.ts";
 import { formatCompactTokens, percentageOf } from "./dashboard-format.ts";
-import type { GoalLedgerEvent } from "../goal-ledger.ts";
+import type { GoalLedgerEvent } from "../goal-ledger-core.ts";
 import type { GoalRecord, GoalTask } from "../goal-record.ts";
 import { deriveGoalActivity, type GoalActivityItem } from "../goal-activity.ts";
 

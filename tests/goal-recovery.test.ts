@@ -1,11 +1,17 @@
+import fsDefault from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+import {createGoalCore} from "../extensions/goal-state.ts";
+import {createFakeHost} from "./support/extension-harness.ts";
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
+import {fileURLToPath} from "node:url";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
 
 import { createGoal, type GoalRecord } from "../extensions/goal-record.ts";
-import { goalLedgerPath, invalidateGoalLedgerCache, readGoalLedger } from "../extensions/goal-ledger.ts";
-import { invalidateGoalPoolCache, parseGoalFile, readActiveGoalPool, writeActiveGoalFile, type GoalFileContext } from "../extensions/storage/goal-files.ts";
+import { appendGoalEvent, goalLedgerPath, invalidateGoalLedgerCache, readGoalLedger } from "../extensions/goal-ledger.ts";
+import { archivedPathForGoal, invalidateGoalPoolCache, parseGoalFile, readActiveGoalPool, serializeGoalFile, writeActiveGoalFile, type GoalFileContext } from "../extensions/storage/goal-files.ts";
 import {
 	runRecoveryReport,
 	runRecoveryRepair,
@@ -63,8 +69,6 @@ test("recovery report: malformed goal file, bad ledger line, stale lock, and orp
 		fs.writeFileSync(path.join(ctx.cwd, GOALS_DIR, "active_goal_bad.md"), "this is not a goal file", "utf8");
 		// Malformed ledger line.
 		fs.appendFileSync(path.join(ctx.cwd, GOALS_DIR, "goal_events.jsonl"), "{{{ not json\n", "utf8");
-		// Stale lock (dead pid + old startedAt).
-		writeStaleLock(ctx, "g1.lock");
 		// Orphaned snapshot entry: a snapshot goal whose file does not exist.
 		writeGoal(ctx);
 		readActiveGoalPool(ctx); // cold read writes the pool snapshot
@@ -73,6 +77,8 @@ test("recovery report: malformed goal file, bad ledger line, stale lock, and orp
 		const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
 		snapshot.goals.push({ goalId: "gone", activePath: "active_goal_gone.md", latestStatus: "active" });
 		fs.writeFileSync(snapshotPath, JSON.stringify(snapshot), "utf8");
+		// A stale writer marker blocks new snapshots, but recovery still inspects this older one.
+		writeStaleLock(ctx, "g1.lock");
 
 		const report = runRecoveryReport(ctx);
 		assert.equal(report.healthy, false);
@@ -111,7 +117,6 @@ test("recovery repair: confirmed repair backs up, removes stale locks, and refre
 	const ctx = tempCtx();
 	try {
 		writeGoal(ctx);
-		writeStaleLock(ctx, "g1.lock");
 		// Orphaned snapshot entry.
 		readActiveGoalPool(ctx); // cold read writes the pool snapshot
 		const snapshotPath = path.join(ctx.cwd, ".pi", ".goals-pool-snapshot.json");
@@ -119,6 +124,8 @@ test("recovery repair: confirmed repair backs up, removes stale locks, and refre
 		const orphanCount = snapshot.goals.length;
 		snapshot.goals.push({ goalId: "gone", activePath: "active_goal_gone.md", latestStatus: "active" });
 		fs.writeFileSync(snapshotPath, JSON.stringify(snapshot), "utf8");
+		// A stale writer marker blocks new snapshots, but recovery still inspects this older one.
+		writeStaleLock(ctx, "g1.lock");
 
 		const report = runRecoveryReport(ctx);
 		assert.equal(report.staleLocks.length, 1);
@@ -144,6 +151,32 @@ test("recovery repair: confirmed repair backs up, removes stale locks, and refre
 	} finally {
 		cleanup(ctx);
 	}
+});
+
+for (const condition of ["missing-generation", "in-flight-writer"] as const) test(`recovery refresh handles ${condition}`, async () => {
+	const ctx = tempCtx();
+	try {
+		writeGoal(ctx);
+		readActiveGoalPool(ctx);
+		const snapshotPath = path.join(ctx.cwd, ".pi", ".goals-pool-snapshot.json");
+		const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+		snapshot.goals.push({goalId: "gone", activePath: "active_goal_gone.md", latestStatus: "active"});
+		fs.writeFileSync(snapshotPath, JSON.stringify(snapshot));
+		if (condition === "missing-generation") fs.unlinkSync(path.join(ctx.cwd, ".pi", ".goal-pool-generation"));
+		else fs.writeFileSync(path.join(ctx.cwd, ".pi", ".goal-pool-writer-fixture"), "active");
+		const report = runRecoveryReport(ctx);
+		assert.equal(report.orphanedSnapshotGoals.length, 1);
+		const result = await runRecoveryRepair(ctx, report, async () => true);
+		if (condition === "missing-generation") {
+			assert.deepEqual(result.failures, []);
+			assert.equal(result.applied.some(item => item.includes("refreshed pool snapshot")), true);
+			assert.equal(runRecoveryReport(ctx).orphanedSnapshotGoals.length, 0);
+		} else {
+			assert.equal(result.applied.some(item => item.includes("refreshed pool snapshot")), false);
+			assert.ok(result.failures.some(item => item.operation === "refresh_pool_snapshot" && item.stage === "refresh"));
+			assert.equal(runRecoveryReport(ctx).orphanedSnapshotGoals.length, 1, "an active writer must defer refresh");
+		}
+	} finally {cleanup(ctx);}
 });
 
 test("recovery leaves a live owner's lock alone however old it is", async () => {
@@ -195,6 +228,24 @@ function goalEvents(ctx: GoalFileContext, goalId: string): string[] {
 	return readGoalLedger(ctx).events.filter((event) => "goalId" in event && event.goalId === goalId).map((event) => event.type);
 }
 
+for (const change of ["edit", "replace"] as const) test(`recovery refuses a confirmed completed record that changed (${change})`, async () => {
+	const ctx = tempCtx();
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const file = path.join(ctx.cwd, goal.activePath!);
+		const report = runRecoveryReport(ctx);
+		assert.equal(report.completedActiveGoals.length, 1);
+		const changed = serializeGoalFile({...goal, objective: "Different content"});
+		if (change === "edit") fs.writeFileSync(file, changed);
+		else {fs.writeFileSync(file + ".new", changed); fs.renameSync(file + ".new", file);}
+		const bytes = fs.readFileSync(file);
+		const result = await runRecoveryRepair(ctx, report, async () => true);
+		assert.ok(result.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "validate"));
+		assert.deepEqual(fs.readFileSync(file), bytes);
+		assert.equal(parseGoalFile(file)?.objective, "Different content");
+	} finally {cleanup(ctx);}
+});
+
 test("a completed record stranded at an active path is archived with its ledger events", async () => {
 	const ctx = tempCtx();
 	try {
@@ -202,7 +253,7 @@ test("a completed record stranded at an active path is archived with its ledger 
 		invalidateGoalPoolCache();
 		assert.equal(readActiveGoalPool(ctx).has(goal.id), false, "the pool no longer shows a completed record");
 		const report = runRecoveryReport(ctx);
-		assert.deepEqual(report.completedActiveGoals, [{ goalId: goal.id, activePath: goal.activePath }]);
+		assert.deepEqual(report.completedActiveGoals.map(({goalId, activePath}) => ({goalId, activePath})), [{ goalId: goal.id, activePath: goal.activePath }]);
 		assert.equal(report.healthy, false);
 		assert.match(formatRecoveryReport(report), /completed goal record\(s\) still at active paths[\s\S]*repair` to archive stranded completions/);
 
@@ -228,6 +279,246 @@ test("a completed record stranded at an active path is archived with its ledger 
 	} finally {
 		cleanup(ctx);
 	}
+});
+
+test("late usage does not invalidate an interrupted recovery marker", async () => {
+	const ctx = tempCtx();
+	const originalRename = fsDefault.renameSync;
+	try {
+		const {goal, bytes} = writeStrandedCompletion(ctx);
+		const active = path.join(ctx.cwd, goal.activePath!);
+		const olderPath = archivedPathForGoal(ctx, goal), olderFile = path.join(ctx.cwd, olderPath);
+		const olderBytes = Buffer.from(serializeGoalFile({...goal, revision: (goal.revision ?? 0) + 1, activePath: undefined, archivedPath: olderPath}));
+		fs.writeFileSync(olderFile, olderBytes);
+		fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(from) === active) throw Object.assign(new Error("injected claim interruption"), {code: "EIO"});
+			originalRename(from, to);
+		}) as typeof fsDefault.renameSync;
+		syncBuiltinESMExports();
+		try {
+			const first = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+			assert.ok(first.failures.some(failure => failure.operation === "archive_completed_goal"));
+		} finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports();}
+		const pending = runRecoveryReport(ctx);
+		assert.equal(pending.pendingRecoveryLedger.length, 1);
+		assert.deepEqual(fs.readFileSync(active), bytes);
+		const core = createGoalCore(createFakeHost(ctx).pi as never);
+		core.state.goal = goal;
+		assert.equal(core.goalService.chargeExternalUsage(ctx, 7, 0), null, "hold the debit until recovery is settled");
+		assert.deepEqual(fs.readFileSync(active), bytes, "the marker's source bytes remain intact");
+		// Clean shutdown resumes the already-confirmed claim itself; no second
+		// manual repair is needed before the retained usage can be settled.
+		await core.goalService.drainPendingUsageOnShutdown();
+		const archived = parseGoalFile(path.join(ctx.cwd, pending.pendingRecoveryLedger[0]!.archivePath));
+		assert.equal(archived?.usage.tokensUsed, 7, "late usage is billed exactly once to the archive");
+		assert.deepEqual(fs.readFileSync(olderFile), olderBytes, "older same-owner archive is not billed");
+	} finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+test("recovery records completion for a later incarnation with the same goal id", async () => {
+	const ctx = tempCtx();
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		appendGoalEvent(ctx, {type: "goal_completed", goalId: goal.id, archivePath: ".pi/goals/archived/older.md", at: "2020-01-01T00:00:00.000Z"});
+		const result = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.deepEqual(result.failures, []);
+		invalidateGoalLedgerCache();
+		const completed = readGoalLedger(ctx).events.filter(event => event.type === "goal_completed" && event.goalId === goal.id);
+		assert.equal(completed.length, 2);
+		assert.deepEqual(completed.map(event => event.type === "goal_completed" ? event.archivePath : undefined).includes(".pi/goals/archived/older.md"), true);
+	} finally {cleanup(ctx);}
+});
+
+test("an older recovery marker does not block billing a successor with the same id", async () => {
+	const ctx = tempCtx();
+	const originalRename = fsDefault.renameSync;
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const active = path.join(ctx.cwd, goal.activePath!);
+		fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(from) === active) throw Object.assign(new Error("interrupted claim"), {code: "EIO"});
+			originalRename(from, to);
+		}) as typeof fsDefault.renameSync;
+		syncBuiltinESMExports();
+		try { await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true); }
+		finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports();}
+		const markerDir = path.join(ctx.cwd, RECOVERY_LEDGER_PENDING_DIR);
+		const markerName = fs.readdirSync(markerDir)[0]!;
+		const markerBytes = fs.readFileSync(path.join(markerDir, markerName));
+		const successor = writeActiveGoalFile(ctx, {...goal, createdAt: "2030-01-01T00:00:00.000Z", status: "active", usage: {tokensUsed: 0, activeSeconds: 0}});
+		const core = createGoalCore(createFakeHost(ctx).pi as never);
+		core.state.goal = successor;
+		assert.equal(core.goalService.chargeExternalUsage(ctx, 7, 0)?.usage.tokensUsed, 7);
+		assert.equal(parseGoalFile(active)?.usage.tokensUsed, 7);
+		assert.deepEqual(fs.readFileSync(path.join(markerDir, markerName)), markerBytes, "predecessor marker remains untouched");
+		const pending = runRecoveryReport(ctx).pendingRecoveryLedger[0]!;
+		core.goalService.retainExternalUsage(ctx, goal, 11, 0);
+		await core.goalService.drainPendingUsageOnShutdown();
+		assert.equal(parseGoalFile(path.join(ctx.cwd, pending.archivePath))?.usage.tokensUsed, 11);
+		assert.equal(parseGoalFile(active)?.usage.tokensUsed, 7, "successor is untouched");
+	} finally {fsDefault.renameSync = originalRename; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+for (const embedded of [undefined, ".pi/goals/active_goal_wrong.md"]) test(`recovery resumes a legacy completion with ${embedded ?? "missing"} embedded path`, async () => {
+	const ctx = tempCtx(), originalLink = fsDefault.linkSync;
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const file = path.join(ctx.cwd, goal.activePath!);
+		const otherPath = ".pi/goals/active_goal_wrong.md", otherFile = path.join(ctx.cwd, otherPath);
+		const other = {...createGoal({objective: "Other owner", autoContinue: false, sisyphus: false}), activePath: otherPath};
+		fs.writeFileSync(otherFile, serializeGoalFile(other));
+		const otherBytes = fs.readFileSync(otherFile);
+		fs.writeFileSync(file, serializeGoalFile({...goal, activePath: embedded, createdAt: undefined} as unknown as GoalRecord));
+		fsDefault.linkSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(to).includes("/archived/")) throw new Error("injected archive failure");
+			originalLink(from, to);
+		}) as typeof fsDefault.linkSync;
+		syncBuiltinESMExports();
+		const report = runRecoveryReport(ctx);
+		const first = await runRecoveryRepair(ctx, report, async () => true);
+		assert.ok(first.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "archive"));
+		fsDefault.linkSync = originalLink; syncBuiltinESMExports();
+		const pending = runRecoveryReport(ctx);
+		assert.equal(pending.pendingRecoveryLedger.length, 1);
+		assert.equal(pending.pendingRecoveryLedger[0]!.activePath, goal.activePath);
+		const second = await runRecoveryRepair(ctx, pending, async () => true);
+		assert.deepEqual(second.failures, []);
+		assert.equal(parseGoalFile(path.join(ctx.cwd, pending.pendingRecoveryLedger[0]!.archivePath))?.id, goal.id);
+		assert.deepEqual(fs.readFileSync(otherFile), otherBytes);
+	} finally {fsDefault.linkSync = originalLink; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+test("recovery preserves a previously published archive and completes at a qualified path", async () => {
+	const ctx = tempCtx();
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const preferred = path.join(ctx.cwd, archivedPathForGoal(ctx, goal));
+		const existing = Buffer.from(serializeGoalFile({...goal, revision: (goal.revision ?? 0) + 1, activePath: undefined, archivedPath: archivedPathForGoal(ctx, goal)}));
+		fs.writeFileSync(preferred, existing);
+		const result = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.deepEqual(result.failures, []);
+		assert.deepEqual(fs.readFileSync(preferred), existing);
+		assert.equal(fs.existsSync(path.join(ctx.cwd, goal.activePath!)), false);
+		const archives = fs.readdirSync(path.dirname(preferred)).filter(name => name.includes("_recovery_"));
+		assert.equal(archives.length, 1);
+		assert.equal(parseGoalFile(path.join(path.dirname(preferred), archives[0]!))?.id, goal.id);
+		const recoveredPath = `.pi/goals/archived/${archives[0]}`;
+		assert.deepEqual(goalEvents(ctx, goal.id), ["goal_completed", "goal_archived"]);
+		const successorPath = ".pi/goals/archived/goal_20300101000000_successor.md";
+		const successorBytes = Buffer.from(serializeGoalFile({...goal, createdAt: "2030-01-01T00:00:00.000Z", activePath: undefined, archivedPath: successorPath}));
+		fs.writeFileSync(path.join(ctx.cwd, successorPath), successorBytes);
+		appendGoalEvent(ctx, {type: "goal_completed", goalId: goal.id, archivePath: successorPath, at: "2030-01-01T00:00:00.000Z"});
+		appendGoalEvent(ctx, {type: "goal_archived", goalId: goal.id, archivePath: successorPath, at: "2030-01-01T00:00:00.000Z"});
+		const core = createGoalCore(createFakeHost(ctx).pi as never);
+		core.goalService.retainExternalUsage(ctx, goal, 7, 0);
+		await core.goalService.drainPendingUsageOnShutdown();
+		assert.equal(parseGoalFile(path.join(ctx.cwd, recoveredPath))?.usage.tokensUsed, 7);
+		assert.deepEqual(fs.readFileSync(preferred), existing);
+		assert.deepEqual(fs.readFileSync(path.join(ctx.cwd, successorPath)), successorBytes);
+	} finally {cleanup(ctx);}
+});
+
+test("a pending marker fences normal archival until recovery can finish", async () => {
+	const ctx = tempCtx(), originalLink = fsDefault.linkSync;
+	try {
+		const {goal, bytes} = writeStrandedCompletion(ctx);
+		const file = path.join(ctx.cwd, goal.activePath!);
+		fsDefault.linkSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(to).includes("/completed-")) throw new Error("injected backup failure");
+			originalLink(from, to);
+		}) as typeof fsDefault.linkSync;
+		syncBuiltinESMExports();
+		const first = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.ok(first.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "backup"));
+		fsDefault.linkSync = originalLink; syncBuiltinESMExports();
+		const core = createGoalCore(createFakeHost(ctx).pi as never);
+		core.state.goal = goal;
+		assert.throws(() => core.goalService.apply(ctx, {reconcile: false, archive: true, mutate: current => current}), /pending recovery claim/);
+		assert.deepEqual(fs.readFileSync(file), bytes);
+		const result = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.deepEqual(result.failures, []);
+		assert.equal(fs.existsSync(file), false);
+	} finally {fsDefault.linkSync = originalLink; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+test("marker-only recovery reuses the frozen time for a record without updatedAt", async () => {
+	const ctx = tempCtx(), originalLink = fsDefault.linkSync;
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const file = path.join(ctx.cwd, goal.activePath!);
+		fs.writeFileSync(file, serializeGoalFile({...goal, createdAt: undefined, updatedAt: undefined} as unknown as GoalRecord));
+		fsDefault.linkSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(to).includes("/completed-")) throw new Error("injected backup failure");
+			originalLink(from, to);
+		}) as typeof fsDefault.linkSync;
+		syncBuiltinESMExports();
+		const first = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.ok(first.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "backup"));
+		fsDefault.linkSync = originalLink; syncBuiltinESMExports();
+		await new Promise(resolve => setTimeout(resolve, 5));
+		const pending = runRecoveryReport(ctx);
+		const identity = pending.pendingRecoveryLedger[0]!.createdAt;
+		const worker = fileURLToPath(new URL("./support/recovery-marker-worker.mjs", import.meta.url));
+		const result = JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", worker, ctx.cwd], {encoding: "utf8", timeout: 10000}).trim());
+		assert.deepEqual(result.failures, []);
+		assert.equal(parseGoalFile(path.join(ctx.cwd, pending.pendingRecoveryLedger[0]!.archivePath))?.createdAt, identity);
+		assert.deepEqual(goalEvents(ctx, goal.id), ["goal_completed", "goal_archived"]);
+		assert.equal(fs.existsSync(file), false);
+	} finally {fsDefault.linkSync = originalLink; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+test("recovery retries a transient lock release before ledger backfill", async () => {
+	const ctx = tempCtx();
+	const originalRename = fsDefault.renameSync, originalLink = fsDefault.linkSync;
+	let failRelease = false, injected = false;
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		fsDefault.renameSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (failRelease && String(from).endsWith(".lock")) {injected = true; throw new Error("injected recovery release failure");}
+			originalRename(from, to);
+		}) as typeof fsDefault.renameSync;
+		fsDefault.linkSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			originalLink(from, to);
+			if (String(to).includes("/archived/") && String(to).endsWith(".md")) failRelease = true;
+		}) as typeof fsDefault.linkSync;
+		syncBuiltinESMExports();
+		const pending = runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		setTimeout(() => {failRelease = false;}, 100);
+		const result = await pending;
+		assert.equal(injected, true);
+		assert.ok(result.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "release"));
+		assert.deepEqual(goalEvents(ctx, goal.id), ["goal_completed", "goal_archived"]);
+		assert.deepEqual(runRecoveryReport(ctx).pendingRecoveryLedger, []);
+	} finally {fsDefault.renameSync = originalRename; fsDefault.linkSync = originalLink; syncBuiltinESMExports(); cleanup(ctx);}
+});
+
+test("an interrupted legacy completion claim resumes with the same creation identity", async () => {
+	const ctx = tempCtx(), originalLink = fsDefault.linkSync;
+	try {
+		const {goal} = writeStrandedCompletion(ctx);
+		const active = path.join(ctx.cwd, goal.activePath!);
+		const text = fs.readFileSync(active, "utf8");
+		const legacy = text.replace(/^\s*"createdAt": "[^"]+",?\n/m, "");
+		assert.notEqual(legacy, text);
+		fs.writeFileSync(active, legacy);
+		fsDefault.linkSync = ((from: fsDefault.PathLike, to: fsDefault.PathLike) => {
+			if (String(to).includes("/archived/")) throw new Error("injected archive failure");
+			originalLink(from, to);
+		}) as typeof fsDefault.linkSync;
+		syncBuiltinESMExports();
+		const first = await runRecoveryRepair(ctx, runRecoveryReport(ctx), async () => true);
+		assert.ok(first.failures.some(failure => failure.operation === "archive_completed_goal" && failure.stage === "archive"));
+		fsDefault.linkSync = originalLink; syncBuiltinESMExports();
+		const pending = runRecoveryReport(ctx);
+		assert.equal(pending.pendingRecoveryLedger.length, 1);
+		const identity = pending.pendingRecoveryLedger[0]!.createdAt;
+		assert.ok(identity);
+		const second = await runRecoveryRepair(ctx, pending, async () => true);
+		assert.deepEqual(second.failures, []);
+		const archive = parseGoalFile(path.join(ctx.cwd, pending.pendingRecoveryLedger[0]!.archivePath));
+		assert.equal(archive?.createdAt, identity);
+		assert.deepEqual(goalEvents(ctx, goal.id), ["goal_completed", "goal_archived"]);
+	} finally {fsDefault.linkSync = originalLink; syncBuiltinESMExports(); cleanup(ctx);}
 });
 
 test("a ledger backfill that fails is reported and finished by a later repair", async () => {

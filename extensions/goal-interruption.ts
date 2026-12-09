@@ -32,16 +32,17 @@ export class GoalInterruption {
 		ctx.abort?.();
 		this.core.updateUI(ctx);
 	}
-	pause(ctx: ExtensionContext): void {
+	pause(ctx: ExtensionContext): boolean {
 		const goal = this.core.state.goal;
-		if (goal?.status !== "active") { this.reset(); if (!ctx.isIdle()) ctx.abort?.(); return; }
+		if (goal?.status !== "active") { this.reset(); if (!ctx.isIdle()) ctx.abort?.(); return true; }
 		const order = loadGoalSettings(ctx.cwd).pauseOrder ?? "together";
-		if (order === "turn-first" && !this.isHeld()) { this.stopTurn(ctx); return; }
+		if (order === "turn-first" && !this.isHeld()) { this.stopTurn(ctx); return true; }
+		if (!this.core.pauseActiveGoal(ctx)) return false;
 		this.reset();
 		ctx.ui.setStatus("goal-interrupt", undefined);
-		this.core.pauseActiveGoal(ctx);
 		if (order === "goal-first") { if (!ctx.isIdle()) this.finishGoalId = goal.id; }
 		else ctx.abort?.();
+		return true;
 	}
 	finishTurn(ctx: ExtensionContext): void {
 		if (!this.finishGoalId) return;

@@ -27,10 +27,8 @@ function indexedCustomEntries(manager: SessionManager): IndexedCustomEntries | n
  * Return the newest active-branch entry of each requested custom type that
  * `accept` takes, keyed by custom type.
  *
- * An indexed host answers one query per type, so cost is independent of the
- * session's length; only the newest entry of each type is considered there.
- * Other hosts fall back to one reverse branch scan that stops as soon as every
- * type has an accepted entry, which is the behaviour Goal X always had.
+ * Indexed hosts answer one query per type; malformed newest entries fall back
+ * to the same reverse branch scan used on hosts without the index.
  */
 export function latestActiveCustomEntries(
 	manager: SessionManager,
@@ -39,19 +37,21 @@ export function latestActiveCustomEntries(
 ): Map<string, GoalSessionEntry> {
 	const found = new Map<string, GoalSessionEntry>();
 	const indexed = indexedCustomEntries(manager);
+	const wanted = new Set<string>();
 	if (indexed) {
 		for (const customType of customTypes) {
 			const entry = indexed.getLatestCustomEntry(customType, { scope: "active" });
-			if (entry?.type === "custom" && entry.customType === customType && accept(customType, entry)) found.set(customType, entry);
+			if (!entry) continue;
+			if (entry.type === "custom" && entry.customType === customType && accept(customType, entry)) found.set(customType, entry);
+			else wanted.add(customType);
 		}
-		return found;
-	}
-	const wanted = new Set(customTypes);
+		if (!wanted.size) return found;
+	} else for (const customType of customTypes) wanted.add(customType);
 	const entries = manager.getBranch() as readonly GoalSessionEntry[];
-	for (let i = entries.length - 1; i >= 0 && found.size < wanted.size; i--) {
+	for (let i = entries.length - 1; i >= 0 && wanted.size > 0; i--) {
 		const entry = entries[i]!;
 		if (entry.type !== "custom" || !entry.customType || !wanted.has(entry.customType) || found.has(entry.customType)) continue;
-		if (accept(entry.customType, entry)) found.set(entry.customType, entry);
+		if (accept(entry.customType, entry)) { found.set(entry.customType, entry); wanted.delete(entry.customType); }
 	}
 	return found;
 }

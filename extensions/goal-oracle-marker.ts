@@ -1,11 +1,7 @@
-import { safeIdPart } from "./goal-record.ts";
-import type { OracleAdvice } from "./goal-oracle.ts";
+import type { GoalRecord } from "./goal-record.ts";
+import { goalStorageRoot, type GoalStorageContext } from "./storage/goal-root.ts";
 
-/**
- * The follow-up marker the Oracle arms after it gives advice. It lives apart
- * from the Oracle so the event handlers can check it without loading the Oracle.
- */
-
+/** Events can consume a follow-up without loading the Oracle. */
 export interface ArmedAdvice {
 	goalId: string;
 	fingerprint: string;
@@ -13,45 +9,25 @@ export interface ArmedAdvice {
 	text: string;
 }
 
-const armedByGoalId = new Map<string, ArmedAdvice>();
-
-export function armOracleAdvice(goalId: string, fingerprint: string, advice: OracleAdvice): string {
-	const adviceId = `${fingerprint}-${safeIdPart(advice.alternatives[advice.recommendedIndex]?.title ?? "advice").slice(0, 24)}`;
-	const recommended = advice.alternatives[advice.recommendedIndex]!;
-	armedByGoalId.set(goalId, {
-		goalId,
-		fingerprint,
-		adviceId,
-		text: [
-			"Oracle suggested an alternative path:",
-			`${recommended.title} — ${recommended.rationale}`,
-			"Steps:",
-			...recommended.steps.map((s, i) => `  ${i + 1}. ${s}`),
-			recommended.expectedEvidence.length > 0 ? `Expected evidence: ${recommended.expectedEvidence.join("; ")}` : "",
-			"Attempt this path before reporting blocked again.",
-		].filter(Boolean).join("\n"),
-	});
-	return adviceId;
+const markers = new Map<string, ArmedAdvice>();
+function markerKey(ctx: GoalStorageContext, goal: GoalRecord): string {
+	return JSON.stringify([goalStorageRoot(ctx), goal.id, goal.createdAt]);
 }
 
-/**
- * Restore a durable actionable result to the session-scoped follow-up gate.
- * The marker lives only in memory, so after a restart this is what lets the
- * next meaningful tool call record the follow-up against the original advice.
- */
-export function rearmOracleAdvice(advice: ArmedAdvice): ArmedAdvice {
-	const armed = { ...advice };
-	armedByGoalId.set(armed.goalId, armed);
+export function rearmOracleAdvice(ctx: GoalStorageContext, goal: GoalRecord, advice: Omit<ArmedAdvice, "goalId">): ArmedAdvice {
+	const armed = {...advice, goalId: goal.id};
+	markers.set(markerKey(ctx, goal), armed);
 	return armed;
 }
 
-export function hasPendingOracleAdviceForFocusedGoal(goalId: string): boolean {
-	return armedByGoalId.has(goalId);
+export function hasPendingOracleAdviceForFocusedGoal(ctx: GoalStorageContext, goal: GoalRecord): boolean {
+	return markers.size > 0 && markers.has(markerKey(ctx, goal));
 }
 
-/** Consume the armed marker after a meaningful work attempt. */
-export function consumeOracleFollowupMarker(goalId: string): ArmedAdvice | undefined {
-	const armed = armedByGoalId.get(goalId);
-	armedByGoalId.delete(goalId);
+export function consumeOracleFollowupMarker(ctx: GoalStorageContext, goal: GoalRecord): ArmedAdvice | undefined {
+	if (!markers.size) return;
+	const key = markerKey(ctx, goal);
+	const armed = markers.get(key);
+	markers.delete(key);
 	return armed;
 }

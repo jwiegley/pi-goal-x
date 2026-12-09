@@ -4,6 +4,7 @@
  * behind the tools. The tool files add `execute` to these.
  */
 
+import { StringEnum } from "typebox";
 import { Type, type TSchema } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -124,7 +125,7 @@ export const UPDATE_GOAL_TOOL = define({
 		}, { additionalProperties: false }),
 		executionMode: "sequential",
 		renderCall(args, theme) {
-			return new Text(theme.fg("toolTitle", "update_goal ") + theme.fg("muted", args?.status ?? ""), 0, 0);
+			return new Text(theme.fg("toolTitle", "update_goal ") + theme.fg("muted", typeof args?.status === "string" ? args.status : ""), 0, 0);
 		},
 		renderResult(result, _options, theme) {
 			return renderGoalResult(result, _options, theme);

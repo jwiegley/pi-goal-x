@@ -54,7 +54,7 @@ ${goal.objective.trim()}
 }
 
 /** Index of the brace that closes the leading JSON object, or -1. */
-function findJsonObjectEnd(content: string): number {
+export function findJsonObjectEnd(content: string): number {
 	let depth = 0;
 	let inString = false;
 	let escaped = false;
@@ -107,7 +107,7 @@ function extractObjectiveFromBody(body: string): string | undefined {
  * readable JSON header (malformed), and null when the header is readable but
  * holds no usable goal (for example an empty objective).
  */
-export function parseGoalFileContent(content: string): GoalRecord | null | undefined {
+export function parseGoalFileContent(content: string, onLegacy?: (goal: GoalRecord) => void): GoalRecord | null | undefined {
 	const end = findJsonObjectEnd(content);
 	if (end < 0) return undefined;
 	let raw: Record<string, unknown>;
@@ -117,5 +117,7 @@ export function parseGoalFileContent(content: string): GoalRecord | null | undef
 		return undefined;
 	}
 	const objective = extractObjectiveFromBody(content.slice(end + 1)) ?? raw.objective;
-	return normalizeGoalRecord({ ...raw, objective });
+	const goal = normalizeGoalRecord({ ...raw, objective });
+	if (goal && typeof raw.createdAt !== "string") onLegacy?.(goal);
+	return goal;
 }
