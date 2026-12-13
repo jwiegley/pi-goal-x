@@ -61,6 +61,14 @@ try {
  assert.match(output,/(?:#|ℹ)\s+fail 0/);
  assert.match(output,/(?:#|ℹ)\s+skipped 0/);
  writeFileSync(path.join(evidence,'tests.log'),output);
+ // Only these Oracle lifecycle tests require the session adapter. Keep all
+ // other installed-package checks on the real SDK, including the smoke below.
+ for(const file of ['tests/stubs','tests/goal-audit-oracle.test.ts','scripts/test-adapter-hooks.mjs'])
+  cpSync(path.join(root,file),path.join(artifact,file),{recursive:true});
+ const oracle=run(process.execPath,['--import','./scripts/test-adapter-hooks.mjs','--experimental-strip-types','--test','tests/goal-audit-oracle.test.ts'],artifact);
+ assert.match(oracle,/(?:#|ℹ)\s+fail 0/);
+ assert.match(oracle,/(?:#|ℹ)\s+skipped 0/);
+ writeFileSync(path.join(evidence,'oracle.log'),oracle);
  const sdk=run(process.execPath,['--experimental-strip-types','tests/support/update-goal-sdk-worker.mjs'],artifact);
  assert.equal(JSON.parse(sdk.trim().split('\n').at(-1)).archived,true);
  writeFileSync(path.join(evidence,'responses.log'),sdk);

@@ -9,6 +9,7 @@
     "./tests/goal-atomic-rename.test.ts",
     "./tests/goal-audit-dashboard.test.ts",
     "./tests/goal-audit-lifecycle.test.ts",
+    "./tests/goal-audit-oracle.test.ts",
     "./tests/goal-auditor-selector.test.ts",
     "./tests/goal-auditor.test.ts",
     "./tests/goal-bounded-state.test.ts",
