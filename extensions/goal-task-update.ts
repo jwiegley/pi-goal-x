@@ -1,7 +1,38 @@
 import { nowIso, type GoalRecord, type GoalTask } from "./goal-record.ts";
 import type { GoalLedgerEvent } from "./goal-ledger-core.ts";
-import { findTaskInTree, updateTaskInTree } from "./goal-policy.ts";
 import type { GoalTaskUpdateSpec } from "./goal-service-types.ts";
+
+/**
+ * Recursively find a task by ID in a task tree.
+ */
+export function findTaskInTree(tasks: GoalTask[], taskId: string): GoalTask | undefined {
+	for (const t of tasks) {
+		if (t.id === taskId) return t;
+		if (t.subtasks) {
+			const found = findTaskInTree(t.subtasks, taskId);
+			if (found) return found;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Recursively update a task by ID in a task tree using an updater function.
+ */
+export function updateTaskInTree(tasks: GoalTask[], taskId: string, updater: (task: GoalTask) => GoalTask): GoalTask[] {
+	let next: GoalTask[] | undefined;
+	for (let i = 0; i < tasks.length; i++) {
+		const task = tasks[i]!;
+		let updated = task;
+		if (task.id === taskId) updated = updater(task);
+		else if (task.subtasks) {
+			const subtasks = updateTaskInTree(task.subtasks, taskId, updater);
+			if (subtasks !== task.subtasks) updated = {...task, subtasks};
+		}
+		if (updated !== task) { next ??= tasks.slice(); next[i] = updated; }
+	}
+	return next ?? tasks;
+}
 
 /**
  * Task-update logic with no storage: finding and validating the task, applying

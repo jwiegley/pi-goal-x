@@ -1,9 +1,9 @@
 
 import {createHash} from "node:crypto";
-import {findTaskInTree} from "./goal-policy.ts";
 import {legacyGoalContent} from "./storage/goal-legacy-admission.ts";
 import { cloneGoal, nowIso, type GoalRecord, type GoalTask } from "./goal-record.ts";
-import { findHistoricalArchivePath, readGoalLedgerForGoal, settleOracleOutcome, type GoalLedgerEvent } from "./goal-ledger-core.ts";
+import { findHistoricalArchivePath, readArchiveHints } from "./goal-ledger-stream.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-events.ts";
 import {
 	legacyReceipt,
 	refreshActiveGoalPool,
@@ -24,9 +24,9 @@ import {
 } from "./storage/goal-files.ts";
 import { acquireGoalLock, withGoalLock, type GoalLock } from "./storage/goal-lock-core.ts";
 import {goalStorageRoot} from "./storage/goal-root.ts";
-import { appendLedgerEventsBestEffort } from "./goal-ledger-sink.ts";
+import { appendLedgerEventsBestEffort, settleOracleOutcome } from "./goal-ledger-sink.ts";
 import { planReconcile } from "./goal-reconcile.ts";
-import { applyTaskBatch, applyTaskUpdate, withUpdatedTask } from "./goal-task-update.ts";
+import { applyTaskBatch, applyTaskUpdate, findTaskInTree, withUpdatedTask } from "./goal-task-update.ts";
 import { TurnBuffer } from "./goal-turn-buffer.ts";
 import { addUsage, UsageBaseline, usageSince } from "./goal-usage-baseline.ts";
 import type {
@@ -913,8 +913,7 @@ export class GoalService {
 				// Archival may finish before a cancelled provider reports its usage.
 				// Read the published path, not a guess from the pre-archive timestamp.
 				try {
-					const ledger = readGoalLedgerForGoal(pending.ctx, goalId);
-					const hints = [ledger.archivedArchivePath, ledger.completedArchivePath];
+					const hints = readArchiveHints(pending.ctx, goalId);
 					let archived: GoalRecord | null;
 					if (marked && finishArchive) archived = finishArchive(pending.ctx, pending.goal, hints);
 					else {

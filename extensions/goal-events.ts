@@ -16,8 +16,8 @@ import {
 	isErrorAssistantMessage,
 	isMeaningfulProgressToolCall,
 } from "./goal-format.ts";
-import { invalidateGoalLedgerCache, type GoalLedgerEvent } from "./goal-ledger-core.ts";
-import { shouldArmPostCompactReminder } from "./goal-policy.ts";
+import { invalidateGoalLedgerCache } from "./goal-ledger-cache.ts";
+import type { GoalLedgerEvent } from "./goal-ledger-events.ts";
 import { invalidateGoalSettingsCache } from "./settings/files.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
 import { configureLocale, setTextOverrides } from "./i18n/index.ts";
@@ -25,11 +25,10 @@ import { onGoalLedgerEvents } from "./goal-ledger-sink.ts";
 import { asRecord, nowIso, type AssistantMessageLike, type GoalRecord } from "./goal-record.ts";
 import { goalSelectorLabel, otherOpenGoalCount } from "./goal-pool.ts";
 import { invalidateGoalPoolCache } from "./storage/goal-files.ts";
-import { checkpointTriggerPrompt } from "./prompts/goal-prompts.ts";
+import { checkpointTriggerPrompt, shouldArmPostCompactReminder } from "./prompts/goal-checkpoint.ts";
 import { consumeOracleFollowupMarker } from "./goal-oracle-marker.ts";
-import { sharedLiveRetention } from "./goal-live-retention.ts";
+import { existingLiveRetention } from "./goal-live-store.ts";
 import { sharedRequestTrace } from "./goal-request-trace.ts";
-import { restoreLiveTails, saveLiveTails } from "./goal-live-persist.ts";
 import { clearGoalDrafting, hasActiveDraft, rehydrateDraft } from "./goal-drafting.ts";
 import { syncTerminalInputPause } from "./goal-terminal-input.ts";
 import type { GoalSessionHandles } from "./goal-core-types.ts";
@@ -122,7 +121,6 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	const { pi } = core;
 	// Transients are keyed per session: the context hook of session B must never
 	// overwrite the set that session A's provider request will consume.
-	const liveRetention = sharedLiveRetention();
 	const requestTrace = sharedRequestTrace();
 	const managerNumbers = new WeakMap<object, number>();
 	let managersSeen = 0;
@@ -177,7 +175,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		try {
 			if (session && ctx && ctx.sessionManager !== session.manager) return;
 			const sessionKey = sessionKeyFor(ctx);
-			const changed = cacheGoalHistory(event.payload, liveRetention.contents(sessionKey));
+			const changed = cacheGoalHistory(event.payload, existingLiveRetention()?.contents(sessionKey));
 			requestTrace.observe(sessionKey, changed ?? event.payload);
 			return changed;
 		}
@@ -229,7 +227,10 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	registerGoalContext(pi, async (input, ctx) => {
 		// Load before examining mutable session state; retain one synchronous
 		// transformation after the module becomes available.
-		const {goalContextParts} = await import("./goal-context-parts.ts");
+		const [{ goalContextParts }, { sharedLiveRetention }, { restoreLiveTails, saveLiveTails }] = await Promise.all([
+			import("./goal-context-parts.ts"), import("./goal-live-retention.ts"), import("./goal-live-persist.ts"),
+		]);
+		const liveRetention = sharedLiveRetention();
 		const filtered = filterGoalSessionContext(input);
 		const messages = compactGoalCheckpointContext(filtered ?? input, core.state.goal) ?? filtered;
 		const base = messages ?? input;
@@ -426,7 +427,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		if (!isAbortedAssistantMessage(message) && !isErrorAssistantMessage(message)) {
 			const warning = core.state.cacheStats.record((message as { usage?: unknown } | undefined)?.usage, core.state.goal?.id);
 			if (warning) {
-				ctx.ui.notify([warning, liveRetention.restartNote(), requestTrace.note()].filter(Boolean).join(" "), "warning");
+				ctx.ui.notify([warning, existingLiveRetention()?.restartNote(), requestTrace.note()].filter(Boolean).join(" "), "warning");
 				// The toast scrolls away; keep a record of when the cache broke.
 				const goalId = core.state.goal?.id;
 				if (goalId) appendBestEffort(core, ctx, { type: "goal_cache_warning", goalId, ...core.state.cacheStats.lastMiss(), at: nowIso() });
@@ -536,7 +537,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			let prefix: string | undefined;
 			try { prefix = sessionKeyPrefix(ctx); } catch { /* a stale context: forget everything, as before */ }
 			const mine = (key: string) => prefix === undefined || key === "unidentified" || key.startsWith(prefix);
-			liveRetention.clearMatching(mine);
+			existingLiveRetention()?.clearMatching(mine);
 			for (const key of [...checkedForSaved]) if (mine(key)) checkedForSaved.delete(key);
 		}
 		try {

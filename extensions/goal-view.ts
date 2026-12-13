@@ -2,7 +2,6 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { t } from "./i18n/index.ts";
 import { uiCommandHint, type GoalCommands } from "./goal-controls.ts";
 import type { GoalAccounting } from "./goal-accounting.ts";
-import { goalActivityEvents } from "./goal-ledger-core.ts";
 import { otherOpenGoalCount } from "./goal-pool.ts";
 import { nowIso } from "./goal-record.ts";
 import type { GoalSessionState } from "./goal-session-state.ts";
@@ -189,7 +188,7 @@ export class GoalView {
 		const storage = goalStorageContext(ctx);
 		// The dashboard code loads the first time a goal is shown, so sessions
 		// without a goal never pay for it.
-		void import("./widgets/goal-widget.ts").then(({ makeGoalWidgetFactory }) => {
+		void Promise.all([import("./widgets/goal-widget.ts"), import("./goal-ledger-core.ts")]).then(([{ makeGoalWidgetFactory }, { goalActivityEvents }]) => {
 			if (this.widgetRequest !== request) return; // cleared while loading
 			ctx.ui.setWidget(
 				GOAL_WIDGET_KEY,

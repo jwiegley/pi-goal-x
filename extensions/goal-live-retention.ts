@@ -1,3 +1,4 @@
+import { existingLiveRetention, installLiveRetention } from "./goal-live-store.ts";
 import { asRecord } from "./goal-record.ts";
 import { identityOf, snapshotMessage, unchanged, type Snapshot } from "./goal-message-snapshot.ts";
 
@@ -465,10 +466,6 @@ export class LiveTailRetention {
 	}
 }
 
-const SHARED = Symbol.for("pi-goal-x.liveRetention");
-/** Bump when the retained state changes shape, so a reload never reads an older one. */
-const SHARED_VERSION = 1;
-
 /**
  * One retention for the whole process. Pi loads the extension again on /reload,
  * which would start with nothing and send the next request without the blocks the
@@ -476,8 +473,5 @@ const SHARED_VERSION = 1;
  * check still catches any real change, so reusing the old state is safe.
  */
 export function sharedLiveRetention(): LiveTailRetention {
-	const holder = globalThis as unknown as Record<symbol, { version: number; retention: LiveTailRetention } | undefined>;
-	let shared = holder[SHARED];
-	if (!shared || shared.version !== SHARED_VERSION) holder[SHARED] = shared = { version: SHARED_VERSION, retention: new LiveTailRetention() };
-	return shared.retention;
+	return existingLiveRetention() ?? installLiveRetention(new LiveTailRetention());
 }

@@ -10,7 +10,7 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { GoalCheckpointDetailsV3, GoalRecord } from "./goal-record.ts";
-import { checkpointTriggerPrompt } from "./prompts/goal-prompts.ts";
+import { checkpointTriggerPrompt } from "./prompts/goal-checkpoint.ts";
 import { POST_STOP_ALLOWED_TOOLS } from "./goal-startup.ts";
 import { networkErrorBackoffPlan, type NetworkErrorBackoffPlan, type NetworkErrorRecoveryPolicy } from "./network-error-backoff.ts";
 

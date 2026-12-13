@@ -17,10 +17,6 @@ type PolicyValidation =
 	| { ok: true }
 	| { ok: false; message: string };
 
-function isRunnableStatus(status: GoalStatusLike): boolean {
-	return status === "active";
-}
-
 function isCompletableStatus(status: GoalStatusLike): boolean {
 	// A budget-limited goal is NOT completed by the transition itself, but the
 	// user (or the model on explicit evidence) may still complete it. A blocked
@@ -122,37 +118,7 @@ export function findSubtaskDepthViolation(tasks: GoalTask[], maxDepth: number): 
 	return undefined;
 }
 
-/**
- * Recursively find a task by ID in a task tree.
- */
-export function findTaskInTree(tasks: GoalTask[], taskId: string): GoalTask | undefined {
-	for (const t of tasks) {
-		if (t.id === taskId) return t;
-		if (t.subtasks) {
-			const found = findTaskInTree(t.subtasks, taskId);
-			if (found) return found;
-		}
-	}
-	return undefined;
-}
-
-/**
- * Recursively update a task by ID in a task tree using an updater function.
- */
-export function updateTaskInTree(tasks: GoalTask[], taskId: string, updater: (task: GoalTask) => GoalTask): GoalTask[] {
-	let next: GoalTask[] | undefined;
-	for (let i = 0; i < tasks.length; i++) {
-		const task = tasks[i]!;
-		let updated = task;
-		if (task.id === taskId) updated = updater(task);
-		else if (task.subtasks) {
-			const subtasks = updateTaskInTree(task.subtasks, taskId, updater);
-			if (subtasks !== task.subtasks) updated = {...task, subtasks};
-		}
-		if (updated !== task) { next ??= tasks.slice(); next[i] = updated; }
-	}
-	return next ?? tasks;
-}
+export { findTaskInTree, updateTaskInTree } from "./goal-task-update.ts";
 
 /**
  * Check if all subtasks of a task are complete (for full subtasks only).
@@ -280,10 +246,4 @@ export function sisyphusStepProgress(goal: { sisyphus: boolean; objective: strin
 	return { current, total };
 }
 
-export function shouldArmPostCompactReminder(goal: Pick<GoalPolicyRecordLike, "sisyphus" | "status"> | null): boolean {
-	return !!goal && isRunnableStatus(goal.status);
-}
-
-export function shouldInjectPostCompactReminder(args: { pending: boolean; goal: Pick<GoalPolicyRecordLike, "sisyphus"> | null }): boolean {
-	return args.pending && !!args.goal;
-}
+export { shouldArmPostCompactReminder, shouldInjectPostCompactReminder } from "./prompts/goal-checkpoint.ts";
