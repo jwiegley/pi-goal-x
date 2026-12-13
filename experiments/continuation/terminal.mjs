@@ -42,7 +42,10 @@ const server=http.createServer(async(req,res)=>{
  const system=['system','developer'].includes(first?.role)?JSON.stringify(first.content):'';
  requests.push({at:Date.now(),phase:auditor?'audit':draft?'draft':'execution',action:action.tool??'text',optedIn,
   systemPresent:!!system,executionPromptCorrect:system.includes('create_goal'),systemSHA256:createHash('sha256').update(system).digest('hex')});
- fs.writeFileSync(path.join(cwd,'requests.json'),JSON.stringify(requests,null,2)+'\n');
+ // The walkthrough polls this file while the provider is running.
+ const requestLog=path.join(cwd,'requests.json');
+ fs.writeFileSync(requestLog+'.tmp',JSON.stringify(requests,null,2)+'\n');
+ fs.renameSync(requestLog+'.tmp',requestLog);
  // Give the operator time to use ordinary pause controls while work is visible.
  if(action.tool==='write')await new Promise(resolve=>setTimeout(resolve,scenario==='foreign-focus'?15000:6000));
  if(res.destroyed)return;
