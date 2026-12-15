@@ -110,9 +110,10 @@ test("runGoalCompletionAuditor passes parent modelRuntime into createSession", a
 			},
 		});
 
-		assert.equal(captured?.modelRuntime, runtime);
-		assert.equal((captured?.settingsManager as {settings: {cacheWarming: string}}).settings.cacheWarming, "off");
-		assert.equal(captured?.modelRegistry, undefined);
+		assert.ok(captured);
+		assert.equal(captured.modelRuntime, runtime);
+		assert.equal((captured.settingsManager as {settings: {cacheWarming: string}}).settings.cacheWarming, "off");
+		assert.equal(captured.modelRegistry, undefined);
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
 	}

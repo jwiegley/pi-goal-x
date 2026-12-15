@@ -4,7 +4,6 @@
  * behind the tools. The tool files add `execute` to these.
  */
 
-import { StringEnum } from "typebox";
 import { Type, type TSchema } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -80,9 +79,7 @@ export const GET_GOAL_TOOL = define({
 		renderCall(_args, theme) {
 			return new Text(theme.fg("toolTitle", "get_goal"), 0, 0);
 		},
-		renderResult(result, _options, theme) {
-			return renderGoalResult(result, _options, theme);
-		},
+		renderResult: renderGoalResult,
 });
 
 export const CREATE_GOAL_TOOL = define({
@@ -101,9 +98,7 @@ export const CREATE_GOAL_TOOL = define({
 			const prefix = args?.mode === "sisyphus" ? "create_goal sisyphus " : "create_goal ";
 			return new Text(theme.fg("toolTitle", prefix) + theme.fg("muted", args?.objective ?? ""), 0, 0);
 		},
-		renderResult(result, _options, theme) {
-			return renderGoalResult(result, _options, theme);
-		},
+		renderResult: renderGoalResult,
 });
 
 export const UPDATE_GOAL_TOOL = define({
@@ -127,9 +122,7 @@ export const UPDATE_GOAL_TOOL = define({
 		renderCall(args, theme) {
 			return new Text(theme.fg("toolTitle", "update_goal ") + theme.fg("muted", typeof args?.status === "string" ? args.status : ""), 0, 0);
 		},
-		renderResult(result, _options, theme) {
-			return renderGoalResult(result, _options, theme);
-		},
+		renderResult: renderGoalResult,
 });
 
 export const SET_GOAL_TASKS_TOOL = define({
@@ -148,9 +141,7 @@ export const SET_GOAL_TASKS_TOOL = define({
 			const summary = args?.change_summary ? truncateText(args.change_summary, 80) : `${args?.tasks?.length ?? 0} tasks`;
 			return new Text(theme.fg("toolTitle", "set_goal_tasks ") + theme.fg("muted", summary), 0, 0);
 		},
-		renderResult(result, _options, theme) {
-			return renderGoalResult(result, _options, theme);
-		},
+		renderResult: renderGoalResult,
 });
 
 export const UPDATE_GOAL_TASK_TOOL = define({
@@ -175,9 +166,7 @@ export const UPDATE_GOAL_TASK_TOOL = define({
 			const summary = args?.updates?.length ? `${args.updates.length} updates` : `${args?.task_id ?? ""} ${args?.status ?? ""}`;
 			return new Text(theme.fg("toolTitle", "update_goal_task ") + theme.fg("muted", summary), 0, 0);
 		},
-		renderResult(result, _options, theme) {
-			return renderGoalResult(result, _options, theme);
-		},
+		renderResult: renderGoalResult,
 });
 
 export const QUESTIONNAIRE_TOOL = define({
@@ -194,7 +183,7 @@ export const QUESTIONNAIRE_TOOL = define({
 			}), { minItems: 1 }),
 		}, { additionalProperties: false }),
 		renderCall() { return new Text(QUESTIONNAIRE_TOOL_NAME, 0, 0); },
-		renderResult(result, _opts, theme) { return renderGoalResult(result, _opts, theme); },
+		renderResult: renderGoalResult,
 });
 
 export const PROPOSE_DRAFT_TOOL = define({
@@ -214,5 +203,5 @@ export const PROPOSE_DRAFT_TOOL = define({
 		renderCall(args, theme) {
 			return lateRender.proposalCall?.(args, theme) ?? new Text(theme.fg("toolTitle", "propose_goal_draft ") + theme.fg("muted", String(args?.objective ?? "")), 0, 0);
 		},
-		renderResult(result, _opts, theme) { return renderGoalResult(result, _opts, theme); },
+		renderResult: renderGoalResult,
 });
