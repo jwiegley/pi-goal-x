@@ -295,6 +295,14 @@ test("after a reload only the new session answers: a request gets one reply (the
 	await after.sessionStart("reload"); // a second start in the same extension must not stack listeners either
 	await ask();
 	assert.equal(replies.length, 1);
+
+	let creations = 0;
+	bus.on("pi-goal:event:v1", value => {
+		if ((value as { event: { type: string } }).event.type === "goal_created") creations++;
+	});
+	after.core.lifecycle.create({ objective: "After reload", autoContinue: false, sisyphus: false }, after.ctx);
+	await after.emit("session_shutdown", { reason: "quit" });
+	assert.equal(creations, 1, "only the live session forwards the ledger event");
 });
 
 test("every command the extension registers can be run over RPC, and nothing else", async (t) => {

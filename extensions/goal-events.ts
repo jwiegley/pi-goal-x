@@ -508,6 +508,9 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		// endSession owns the final buffered write and debit drain. Never persist its retired draft afterward.
 		if (outgoing && core.state.goal && !core.goalService.isTurnBuffered()) run(() => {core.goalService.persist(outgoing.storage);});
 		run(() => core.goalService.endSession(outgoing?.storage));
+		// Forward the final drain, then detach before a replacement can publish.
+		stopLedgerEvents?.();
+		stopLedgerEvents = undefined;
 		run(() => core.clearContinuationState());
 		run(() => core.clearActiveAccounting());
 		run(() => core.view.stopAuditAnimation());
@@ -548,7 +551,6 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			// The module code loads only for someone who set `module`.
 			const withModule = (use: (module: typeof import("./goal-user-module.ts")) => void) => { void import("./goal-user-module.ts").then(use, () => {}); };
 			if (startSettings.module) withModule(module => { module.resetUserModule(); module.sendEventToUserModule(startSettings.module, []); });
-			stopLedgerEvents?.();
 			stopLedgerEvents = onGoalLedgerEvents(events => {
 				for (const event of events) { try { (core as unknown as GoalCore).pi.events?.emit("pi-goal:event:v1", { v: 1, event: Object.freeze(structuredClone(event)) }); } catch { /* The bus is best effort. */ } }
 				const file = loadGoalSettings(ctx.cwd).module;
