@@ -1,18 +1,7 @@
 /**
- * Small translation layer. The English text is written at the call site and is
- * also the lookup key, so adding a feature in English needs no catalog change:
- *
- *   ctx.ui.notify(t("Goal paused."), "info");
- *   ctx.ui.notify(t("Budget {percent}% used", { percent }), "warning");
- *   tn(count, { one: "{n} task left", other: "{n} tasks left" });
- *
- * A translation is a catalog (English text -> translated text) registered
- * under a locale code in `locales/index.ts`. A missing entry falls back to the
- * English text, so a half-finished catalog still works.
- *
- * Only text a person reads in the host UI goes through `t`. Prompts, tool
- * descriptions and anything else the model sees stay English, because changing
- * them would change the model's behavior and break prompt caching.
+ * Host UI only. English text is both lookup key and fallback, e.g.
+ * t("Budget {percent}% used", { percent }). Keep model-facing prompts and
+ * tool descriptions in English for stable behavior and prompt caching.
  */
 
 /** Values that can fill a `{name}` placeholder. */
@@ -46,26 +35,25 @@ export function currentLocale(): string {
 	return activeLocale;
 }
 
-let overrides: Record<string, string> | undefined;
+let overrides: Map<string, string> | undefined;
 
 /** The user's own wording (the `texts` setting). It wins over the language catalog. */
 export function setTextOverrides(texts: Record<string, string> | undefined): void {
-	overrides = texts && Object.keys(texts).length ? texts : undefined;
+	overrides = texts && new Map(Object.entries(texts));
 }
 
 /** Translates `text` and fills in `{name}` placeholders. */
 export function t(text: string, vars?: Vars): string {
-	const own = overrides && Object.hasOwn(overrides, text) ? overrides[text] : undefined;
-	if (own !== undefined) return fill(own, vars);
-	const entry = activeCatalog?.[text];
+	const entry = overrides?.get(text) ?? activeCatalog?.[text];
 	return fill(typeof entry === "string" ? entry : text, vars);
 }
 
 /** Picks the right plural form for `count`. `{n}` is filled with the count. */
 export function tn(count: number, forms: { one: string; other: string }, vars?: Vars): string {
-	const mine = (text: string) => overrides && Object.hasOwn(overrides, text) ? overrides[text] : undefined;
-	const own = mine(forms.one) ?? mine(forms.other);
-	if (own !== undefined) return fill(mine(count === 1 ? forms.one : forms.other) ?? own, { n: count, ...vars });
+	const own = count === 1
+		? overrides?.get(forms.one) ?? overrides?.get(forms.other)
+		: overrides?.get(forms.other) ?? overrides?.get(forms.one);
+	if (own !== undefined) return fill(own, { n: count, ...vars });
 	const category = new Intl.PluralRules(activeLocale).select(count);
 	const entry = activeCatalog?.[forms.other];
 	const translated = typeof entry === "object" ? entry[category] ?? entry.other : undefined;
